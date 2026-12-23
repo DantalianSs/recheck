@@ -122,10 +122,12 @@ Claude повторяет каждую находку запуском и реш
 Нужны Linux, git, Python 3.10 или новее, Claude Code и Codex CLI, в котором выполнен вход.
 
 ```bash
-git clone https://github.com/DantalianSs/vadymk-recheck.git
+git clone https://github.com/DantalianSs/vadymk-recheck.git ~/.local/share/recheck
 mkdir -p ~/.claude/skills
-ln -s "$PWD/vadymk-recheck/skill" ~/.claude/skills/recheck
+ln -s ~/.local/share/recheck/skill ~/.claude/skills/recheck
 ```
+
+Обновить: `git -C ~/.local/share/recheck pull`. Если хочешь менять скилл, клонируй его ещё раз в другую папку: правка в установленной сразу действует во всех сессиях.
 
 Проверка, что Codex готов:
 
