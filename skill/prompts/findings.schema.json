@@ -1,0 +1,42 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings", "checked", "not_checked"],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "file", "function", "line", "happens", "expected", "conditions", "harm", "proof", "proven_by_run", "introduced_now"],
+        "properties": {
+          "title": {"type": "string", "description": "Одной фразой: что сломано"},
+          "file": {"type": "string"},
+          "function": {"type": "string", "description": "Функция или место, пусто, если вне функции"},
+          "line": {"type": "integer"},
+          "happens": {"type": "string", "description": "Что происходит, с точными входными данными"},
+          "expected": {"type": "string", "description": "Что должно происходить и откуда это следует"},
+          "conditions": {
+            "type": "array",
+            "description": "Всё, что должно совпасть, каждое условие отдельно",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["what", "usual"],
+              "properties": {
+                "what": {"type": "string"},
+                "usual": {"type": "boolean", "description": "true, если само по себе это обычное дело"}
+              }
+            }
+          },
+          "harm": {"type": "string", "description": "Чем это кончится, заметят ли и можно ли исправить"},
+          "proof": {"type": "string", "description": "Команда и её вывод или точная цепочка строк"},
+          "proven_by_run": {"type": "boolean"},
+          "introduced_now": {"type": "boolean", "description": "false, если ошибка была до этого изменения"}
+        }
+      }
+    },
+    "checked": {"type": "array", "items": {"type": "string"}, "description": "Что проверено и в порядке"},
+    "not_checked": {"type": "array", "items": {"type": "string"}, "description": "До чего не дошло или что нельзя проверить здесь"}
+  }
+}
