@@ -48,6 +48,16 @@ class Case(unittest.TestCase):
         (self.root / name).parent.mkdir(parents=True, exist_ok=True)
         (self.root / name).write_text(text)
 
+    def commit(self, *arguments, cwd=None):
+        self.git("add", "-A", "-f", cwd=cwd)
+        self.git("commit", "-qm", "more", *arguments, cwd=cwd)
+
+    def bare(self, critical="нет", more="", **files):
+        """A folder without git."""
+        self.put("AGENTS.md", PROFILE.format(critical=critical, more=more))
+        for name, text in files.items():
+            self.put(name, text)
+
     def git(self, *arguments, cwd=None):
         return subprocess.run(["git", *arguments], cwd=cwd or self.root, env=self.env, check=True, capture_output=True, text=True).stdout
 
@@ -62,7 +72,7 @@ class Case(unittest.TestCase):
         self.git("commit", "-qm", "start")
 
     def call(self, *arguments, code=0, cwd=None):
-        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True)
+        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, errors="surrogateescape")
         self.assertEqual(done.returncode, code, f"{arguments[0]}: {done.stdout}\n{done.stderr}")
         return done.stdout + done.stderr
 
@@ -76,6 +86,18 @@ class Case(unittest.TestCase):
     def seen(self):
         """What the last reviewer was shown."""
         return json.loads(sorted(self.fake.glob("seen-*"), key=lambda p: int(p.stem.split("-")[1]))[-1].read_text())
+
+    def files(self):
+        return [f for f in self.seen()["files"] if not f.startswith(".reviewer")]
+
+    def line(self, words):
+        """The line of the last start that begins with these words."""
+        return next((line for line in self.said.splitlines() if line.startswith(words)), "")
+
+    def tools(self, home, *folders, place="/nowhere"):
+        code = f"import importlib.util as u,json,pathlib; s=u.spec_from_file_location('r',{str(SCRIPT)!r}); m=u.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(m.tools(pathlib.Path({str(place)!r}), pathlib.Path({str(home / 'work/mine')!r}))))"
+        done = subprocess.run([sys.executable, "-c", code], env={**self.env, "RECHECK_CODEX": "codex", "HOME": str(home), "PATH": ":".join(str(home / f) for f in folders)}, capture_output=True, text=True)
+        return [p[len(str(home)):] for p in json.loads(done.stdout)]
 
 
 class Boundaries(Case):
@@ -146,6 +168,74 @@ class Boundaries(Case):
         self.call("review", run)
         self.assertIn("+a = 2", self.seen()["diff"])
 
+    def test_a_base_that_moved_on_is_not_our_change(self):
+        self.project(**{"other.py": "a = 1\n"})
+        self.git("branch", "develop")
+        self.git("checkout", "-qb", "task")
+        self.put("mine.py")
+        self.commit()
+        self.git("checkout", "-q", "develop")
+        self.put("other.py", "a = 2\n")
+        self.commit()
+        self.git("checkout", "-q", "task")
+        self.start("--base", "develop")
+        self.assertIn("Файлы: mine.py", self.said)
+        self.assertNotIn("other.py", self.said)
+
+    def test_what_others_change_after_the_start_is_not_ours(self):
+        self.project(**{"other.py": "a = 1\n"})
+        self.put("mine.py", "mine = 1\n")
+        run = self.start("--paths", "mine.py")
+        self.put("other.py", "foreign = 1\n")
+        self.call("review", run)
+        self.assertIn("mine = 1", self.seen()["diff"])
+        self.assertNotIn("foreign", self.seen()["diff"])
+
+    def test_what_git_was_told_to_overlook(self):
+        self.project(**{"api/a.py": "a = 1\n", "client/b.py": "b = 1\n", "config.py": "password = ''\n"})
+        self.git("sparse-checkout", "set", "--cone", "api")
+        self.put("api/a.py", "a = 2\n")
+        self.git("update-index", "--assume-unchanged", "config.py")
+        self.put("config.py", "password = 'mine'\n")
+        run = self.start()
+        self.call("review", run)
+        self.assertNotIn("client/b.py", self.seen()["diff"])       # not deleted, only not checked out
+        self.assertNotIn("mine", self.seen()["diff"])
+        self.assertIn("config.py", self.line("Помечены в git как неизменные"))
+        self.assertIn("снимок не знает", self.call("undo", run, "config.py", code=1))
+        self.assertEqual((self.root / "config.py").read_text(), "password = 'mine'\n")
+
+    def test_a_change_in_the_very_second_of_the_commit(self):
+        self.project()
+        for n in range(3):
+            self.put("app.py", f"x = {n}\n")
+            self.commit()
+            self.put("app.py", f"y = {n}\n")                      # the same size, the same second: git itself has to look inside
+            self.call("review", self.start())
+            self.assertIn(f"+y = {n}", self.seen()["diff"])
+
+    def test_a_project_before_its_first_commit(self):
+        self.git("init", "-q")
+        self.bare(**{"tool.py": "tool = 1\n"})
+        self.git("add", "tool.py")
+        self.put("tool.py", "tool = 2\n")
+        self.call("review", self.start("--files", "tool.py"))
+        self.assertIn("+tool = 2", self.seen()["diff"])
+
+    def test_all_worktrees_share_the_profile_and_the_memory(self):
+        self.project()
+        self.put("AGENTS.md", "# Work project\n")
+        self.commit()
+        Path(self.call("start", code=1).split("репозитория в ")[1].split("/profile.md")[0], "profile.md").write_text(PROFILE.format(critical="нет", more=""))
+        self.put("new.py")
+        run = self.start()
+        self.call("review", run)
+        self.call("reject", run, "--place", "a.py::x", "--what", "мелочь", "--why", "редко")
+        other = self.box / "work/second"
+        self.git("worktree", "add", "-qb", "task", str(other))
+        (other / "new.py").write_text("x = 1\n")
+        self.assertIn("мелочь", self.call("review", self.start(cwd=other), cwd=other))
+
     def test_no_profile_no_run(self):
         self.project()
         self.put("AGENTS.md", "# Project\n")
@@ -164,8 +254,10 @@ class Boundaries(Case):
 
     def test_home_folder_is_refused(self):
         self.git("init", "-q")
-        self.env["HOME"] = str(self.root)
-        self.assertIn("домашняя папка", self.call("start", "--files", ".", code=1))
+        (self.box / "link").symlink_to(self.root)
+        for home in (self.root, self.box / "link"):
+            self.env["HOME"] = str(home)
+            self.assertIn("домашняя папка", self.call("start", "--files", ".", code=1))
 
 
 class Closed(Case):
@@ -185,6 +277,13 @@ class Closed(Case):
         self.assertIn("scan [1].PDF", self.said)
         self.assertIn("ничего не закрыли, проверь написание: нетакого", self.said)
 
+    def test_plans_are_closed_and_pages_about_a_plan_are_not(self):
+        pages = ["content/plan-pro.md", "content/plants.md", "content/plants/rose.md", "decisions-tree.md"]
+        self.project(**{name: "why\n" for name in ("PLAN.md", "PLAN2.md", "PLANNING.md", "PLAN/step.md", "DECISIONS.md", *pages)})
+        self.put("new.py")
+        self.call("review", self.start())
+        self.assertEqual(self.files(), ["AGENTS.md", "app.py", *pages, "new.py"])
+
     def test_signed_in_files_are_closed_even_in_git(self):
         names = ["storage_state.json", "e2e/storageState.json", "Site.HAR", "bot.session", "cookies.txt", "serviceAccountKey.json", "id_ecdsa", "config/secrets.yml", "infra/main.tfstate", ".git-credentials"]
         self.project(**{n: "signed in\n" for n in names[::2]})
@@ -196,6 +295,233 @@ class Closed(Case):
         self.assertEqual([f for f in self.seen()["files"] if not f.startswith(".reviewer")], ["AGENTS.md", "app.py", "session.py", "tokens.json"])
         for n in names:
             self.assertNotIn(n, self.seen()["objects"])
+
+    def test_names_and_folders_of_secrets(self):
+        names = [".envrc", ".env-prod", ".envs/prod", "secrets/db_password", "secrets/deep/api.yaml", ".aws/credentials", ".docker/config.json", "credentials.yml", "Secret.json", ".secrets", ".vault_pass", ".dev.vars",
+                 "terraform.tfvars", "kubeconfig", "x-firebase-adminsdk-1.json", "gcp-key.json", "local.settings.json", "wp-config.php", "password.txt", "app.db3", "state.db-wal", "playwright/.auth/user.json", ".env.template", ".env.dist", "test/cacert.pem", "profile/Cookies", "profile/Cookies-wal", "profile/Login Data", "profile/Login Data For Account-journal", "profile/Web Data-shm",
+                  "profile/logins-backup.json", "profile/Safe Browsing Cookies", "profile/Account Web Data", "profile/Local State", "signedInUser.json", "Cookies.binarycookies", "app.db.bak", "bot.session-wal",
+                  "server.key.bak", "auth.json.old", "credentials.json.bak", "logins.json.bak", "profile/Local State.bak", "app.sqlite.backup", "app.db.1", "app.db-wal.old", "app.db.2.gz", "app.db~",
+                  ".docker/config.json.bak", "secrets/prod.sql.gz", ".env.example.old"]
+        plain = ["secrets/manager.py", "src/credentials/service.py", "credentials.py", "keyboard.json", ".env.sample", "cookies.py", "cookies-policy.html", "web data.py", "session.py", "sql.db.py", "auth.py.orig", "notes.old", "changelog.1.gz", "libkey.so.1", "storage/framework/state/x.json", "schema.sqlite.sql"]
+        self.project(**{n: "tracked\n" for n in names + plain})
+        self.put("new.py")
+        self.call("review", self.start())
+        self.assertEqual(self.files(), sorted(["AGENTS.md", "app.py", "new.py", *plain]))
+        for n in names:
+            self.assertNotIn(n, self.seen()["objects"])
+        self.setUp()                                               # and the same names when git does not know them
+        self.project()
+        for n in [*names, "new.py"]:
+            self.put(n, "new\n")
+        self.call("review", self.start())
+        self.assertEqual(self.files(), ["AGENTS.md", "app.py", "new.py"])
+
+    def test_a_secret_inside_the_change_is_named(self):
+        self.project(**{"secrets/api.yaml": "a: 1\n"})
+        self.put("secrets/api.yaml", "a: 2\n")
+        self.put("new.py")
+        self.start()
+        self.assertIn("secrets/api.yaml", self.line("Есть в изменении, но закрыто"))
+
+    def test_what_is_encrypted_in_git_stays_closed(self):
+        for rule in (".gitattributes", ".git/info/attributes"):
+            with self.subTest(rule=rule):
+                self.setUp()
+                self.project(**{"private.cfg": "password\n", "former.cfg": "password\n"})       # in git they are open: the rule came later, in this very task
+                self.git("rm", "-q", "former.cfg")
+                self.git("config", "filter.git-crypt.clean", "tr a-z n-za-m")
+                self.put(rule, "*.cfg filter=git-crypt\n")
+                self.put("private.cfg", "password too\n")
+                self.put("fresh.cfg", "password three\n")
+                self.put("new.py")
+                run = self.start("--loop")
+                self.assertIn("private.cfg", self.line("Есть в изменении, но закрыто"))
+                self.assertIn("fresh.cfg", self.line("Закрыто, потому что"))
+                (self.root / rule).unlink()                        # the rule goes away: what was closed stays closed to the end
+                self.call("review", run)
+                self.assertNotIn("password", self.seen()["diff"])
+                self.assertFalse({"private.cfg", "fresh.cfg", "former.cfg"} & {*self.seen()["objects"]})
+                (self.root / "private.cfg").unlink()
+                self.call("undo", run, "private.cfg")
+                self.assertEqual((self.root / "private.cfg").read_text(), "password too\n")
+                self.put("app.py", "y = 1\n")
+                (self.root / "private.cfg").unlink()
+                self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y")
+                self.call("review", run)
+                self.assertNotIn("password", self.seen()["diff"])
+
+    def test_what_is_encrypted_stays_closed_without_git_too(self):
+        self.bare(**{".gitattributes": "*.cfg filter=git-crypt\n", "private.cfg": "password\n", "new.py": "x = 1\n"})
+        self.call("review", self.start("--files", "private.cfg", "new.py"))
+        self.assertEqual(self.files(), ["new.py"])
+
+    def test_git_decides_by_what_it_tracks_now(self):
+        self.project(**{".gitignore": "data/*\n!data/*.csv\nforced.py\n", "scan.pdf": "public\n"})
+        self.git("checkout", "-qb", "task")
+        for name in ("tests/rates.csv", "src/vendor/model.py", "forced.py"):
+            self.put(name, "task = 1\n")
+        self.commit()
+        self.put("staged.csv", "task = 1\n")
+        self.git("add", "staged.csv")
+        self.git("rm", "-q", "--cached", "scan.pdf")
+        self.put("scan.pdf", "personal\n")                        # no longer in git: a paper of the user
+        self.put("data/clients.csv", "personal\n")                # let in by .gitignore, still not in git
+        self.put("lib/vendor/own.py", "task = 1\n")               # a folder of that name, but not made by a package manager
+        self.call("review", self.start())
+        self.assertEqual(self.files(), [".gitignore", "AGENTS.md", "app.py", "forced.py", "lib/vendor/own.py", "src/vendor/model.py", "staged.csv", "tests/rates.csv"])
+        self.assertNotIn("personal", self.seen()["diff"])
+        for name in ("scan.pdf", "data/clients.csv"):
+            self.assertIn(name, self.line("Закрыто, потому что"))
+
+    def test_outside_git_only_texts_of_a_sane_size(self):
+        self.project()
+        for kind in "tiff bmp heif avif psd rtf epub pages xlsm tar.xz tar.bz2 zst webm mkv vcf ics".split():
+            self.put(f"pers/a.{kind}", "personal\n")
+        (self.root / "pers/unknown.kind").write_bytes(b"personal \0\1\2")
+        self.put("pers/dump.sql", "personal\n" * 200_000)
+        self.put("pers/hidden.py", "personal\n")
+        (self.root / "pers/hidden.py").chmod(0)
+        (self.root / "pers/link").symlink_to(self.fake / "plan.json")
+        self.put("new.py")
+        self.call("review", self.start())
+        self.assertEqual(self.files(), ["AGENTS.md", "app.py", "new.py"])
+        self.assertIn("pers/ (20)", self.line("Закрыто, потому что"))
+
+    def test_dependencies_obey_the_same_rules(self):
+        self.project(more="- Закрыть от проверяющего: data, third/vendor, node_modules/ours\n", **{".gitignore": "node_modules\n.venv\n/vendor\n", "third/vendor/acme/private.py": "s = 1\n"})
+        for name in ("vendor/autoload.php", "vendor/acme/a.php", "vendor/acme/.env", "vendor/scan.pdf", "node_modules/pkg/data/tz.json", "node_modules/pkg/logo.png", "node_modules/pkg/server.key",
+                     "node_modules/ours/x.js", ".venv/lib/python3/site-packages/certifi/cacert.pem"):
+            self.put(name)
+        for name in ("node_modules/ours-too/dump.sql", "node_modules/ours-too/dump.sql.gz", "node_modules/ours-too/old.sql.1", "node_modules/ours-too/people-1.csv", "node_modules/ours-too/data.json", "node_modules/ours-too/data/iris.csv", "node_modules/ours-too/maps/a.csv", "node_modules/ours-too/maps/b.zip",
+                     "node_modules/.cache/babel/app.json"):
+            self.put(name)
+        self.put("new.py")
+        self.call("review", self.start("--hide", "*.sql*", "*.json", "people*", "maps/*", "maps/*.*"))   # "*.json" for packages as well would leave them without package.json
+        self.assertEqual(self.files(), [".gitignore", ".venv/lib/python3/site-packages/certifi/cacert.pem", "AGENTS.md", "app.py", "new.py", "node_modules/ours-too/data.json", "node_modules/ours-too/data/iris.csv", "node_modules/ours-too/maps/a.csv", "node_modules/ours-too/maps/b.zip", "node_modules/pkg/data/tz.json", "node_modules/pkg/logo.png",
+                                        "vendor/acme/a.php", "vendor/autoload.php"])
+        for name in ("node_modules", ".venv", "vendor"):
+            self.assertIn(name, self.line("Зависимости войдут"))
+
+    def test_links_of_dependencies_never_lead_back_into_the_project(self):
+        self.project(**{".gitignore": ".venv\n", "saved/a.js": "a\n", "scripts/run": f"#!{self.root}/.venv/bin/python\n"})
+        self.put("saved/.env", "KEY=only copy\n")
+        (self.root / "node_modules").symlink_to(self.root / "saved")
+        self.commit()
+        self.git("rm", "-q", "--cached", "saved/.env")
+        self.put(".venv/pyvenv.cfg", "home = /usr/bin\n")
+        (self.root / ".venv/bin").symlink_to(self.root / "scripts")
+        self.put("new.py")
+        before = sorted(str(p) for p in self.root.rglob("*") if ".git/" not in str(p))
+        run = self.start()
+        self.call("prepare", run, "opus")
+        self.assertEqual((self.root / "saved/.env").read_text(), "KEY=only copy\n")
+        self.assertEqual((self.root / "scripts/run").read_text(), f"#!{self.root}/.venv/bin/python\n")
+        self.assertEqual(sorted(str(p) for p in self.root.rglob("*") if ".git/" not in str(p)), before)
+        self.assertEqual((run / "copies/opus/node_modules/a.js").resolve(), run / "copies/opus/saved/a.js")
+        self.assertEqual((run / "copies/opus/scripts/run").read_text(), f"#!{self.root}/.venv/bin/python\n")      # the code to check is shown as it is
+
+    def test_without_git_dependencies_have_to_be_named(self):
+        self.bare(**{"tool.py": "x = 1\n", "node_modules/a.js": "a\n", "vendor/autoload.php": "a\n", "vendor/passport.pdf": "p\n"})
+        self.call("review", self.start("--files", "tool.py"))
+        self.assertEqual(self.files(), ["tool.py"])
+        self.call("review", self.start("--files", "tool.py", "node_modules"))
+        self.assertEqual(self.files(), ["node_modules/a.js", "tool.py"])
+
+    def test_patterns_mean_what_people_write(self):
+        names = ["apps/web/keys/x.txt", "cred.sql", "deep/er/cred.sql", "samples/deep/two.py", "samples/one.py", "z/api/keys/y.py", "z/keys/extra/x.py"]
+        self.project(**{".gitignore": "ignored/\n", **{n: "s\n" for n in names}})
+        self.put("ignored/a.txt")
+        self.put("new.py")
+        for pattern, closed in (("./samples", names[3:5]), ("samples/", names[3:5]), ("samples/**", names[3:5]), ("samples/**/*.py", names[3:5]), ("**/*.sql", names[1:3]), ("apps/**/keys/*", names[:1]), ("apps/**/web", names[:1]), ("z/**/keys/**/*.py", names[5:]),
+                                ("samples", names[3:5]), ("*.sql", names[1:3]), ("*.SQL", names[1:3]), ("Samples", names[3:5]), ("s?mples/one.py", names[4:5])):
+            with self.subTest(pattern=pattern):
+                self.call("review", self.start("--hide", pattern))
+                self.assertEqual([n for n in names if n not in self.files()], closed)
+                self.assertNotIn("ничего не закрыли", self.said)
+        self.start("--hide", "ignored", "./nothing/**/*.py")
+        self.assertIn("проверь написание: nothing/**/*.py", self.said)
+
+    def test_every_file_is_named_before_it_is_shown(self):
+        self.project()
+        self.put("new.py")
+        self.put("docs/plan.md", "why\n")
+        self.put("samples/a.py")
+        for n in range(30):
+            self.put(f"z{n:02}.py")
+        self.put("table.csv", "personal\n")
+        run = self.start("--loop", "--hide", "samples")
+        for name in ("docs/plan.md", "samples/a.py", "table.csv"):
+            self.assertIn(name, self.line("Закрыто, потому что"))
+        self.assertIn("z29.py", (run / "outside.txt").read_text())
+        self.put("late.json", "{}\n")
+        self.put("later.py")
+        for command in (("prepare", run, "opus"), ("review", run), ("review", run)):       # nobody has looked at the warning yet
+            self.assertIn("late.json", self.call(*command, code=1))
+        self.assertIn("later.py", self.call("review", run, "--hide", "late.json", code=1))
+        self.put("last.py")
+        said = self.call("review", run, "--seen", code=1)          # agreed to what was named, and this one was not
+        self.assertIn("last.py", said)
+        self.assertNotIn("later.py", said)
+        self.assertEqual(list(self.fake.glob("seen-*")), [])
+        self.call("review", run, "--seen")
+        self.assertNotIn("late.json", self.files())
+        self.assertIn("later.py", self.files())
+        self.put("app.py", "y = 1\n")
+        self.put("export/customers.json", "{}\n")
+        self.git("add", "table.csv")                               # was closed at the start, now git has it
+        said = self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y")
+        self.assertIn("export/customers.json", said)
+        self.assertIn("table.csv", said)
+        self.call("review", run)
+        self.assertIn("table.csv", self.files())
+
+    def test_instructions_go_without_the_reasons(self):
+        self.project(more="\n## Как работать\n\nТесты: make test\n\n## Записи\n\nПрочитай записи.\n\n```\n# not a heading\n```\n\n### Для всего проекта\n\n- Решение. Так быстрее.\n")
+        self.put("web/CLAUDE.md", "##\t**Записи:** ##\n\n- Решение. Так быстрее.\n\n# Web\n\n")
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("prepare", run, "opus")
+        text = (run / "copies/opus/AGENTS.md").read_text()
+        for part in ("# Project", "make test", "## Дальше\n\nДругое."):
+            self.assertIn(part, text)
+        for part in ("Критичный", "пропадёт запись", "Записи", "Так быстрее", "not a heading"):
+            self.assertNotIn(part, text)
+        self.assertEqual((run / "copies/opus/web/CLAUDE.md").read_text(), "# Web\n\n")
+        self.assertIn("Так быстрее", (self.root / "AGENTS.md").read_text())
+        self.call("review", run)
+        self.put("AGENTS.md", (self.root / "AGENTS.md").read_text().replace("Так быстрее", "Так надёжнее"))
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "AGENTS.md::Записи")
+        self.assertIn("Круги закончены", self.call("review", run, code=1))      # nothing a reviewer could look at
+
+    def test_a_copied_environment_belongs_to_the_copy(self):
+        self.project(**{".gitignore": ".venv\n", "src/pkg/__init__.py": "where = __file__\n", "scripts/tool": "original\n"})
+        subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(self.root / ".venv")], check=True)
+        site = next((self.root / ".venv/lib").glob("python*/site-packages"))
+        (site / "pkg.pth").write_text(f"{self.root}/src\n{self.root}-common/src\n")
+        (self.root / ".venv/bin/run").write_text(f"#!{self.root}/.venv/bin/python\nimport pkg; print(pkg.where)\n")
+        (self.root / ".venv/bin/run").chmod(0o755)
+        (self.root / "scripts/tool").write_text(f"#!{self.root}/.venv/bin/python\n")
+        (self.root / ".venv/bin/tool").symlink_to(self.root / "scripts/tool")
+        self.put("new.py")
+        run = self.start()
+        self.call("prepare", run, "opus")
+        place = run / "copies/opus"
+        self.assertEqual(subprocess.run([str(place / ".venv/bin/run")], capture_output=True, text=True).stdout.strip(), str(place / "src/pkg/__init__.py"))
+        self.assertIn(f"{self.root}-common/src", next(place.glob(".venv/lib/python*/site-packages/pkg.pth")).read_text())
+        self.assertEqual((self.root / "scripts/tool").read_text(), f"#!{self.root}/.venv/bin/python\n")
+        self.assertEqual(os.readlink(place / ".venv/bin/tool"), str(place / "scripts/tool"))
+
+    def test_a_link_into_the_project_leads_into_the_copy(self):
+        self.project(**{"real/a.txt": "original\n"})
+        (self.root / "link").symlink_to(self.root / "real")
+        (self.root / ".reviewer").symlink_to(self.root)
+        self.commit()
+        self.put("new.py")
+        run = self.start()
+        self.call("prepare", run, "opus")
+        (run / "copies/opus/link/a.txt").write_text("changed by a test\n")
+        self.assertEqual((self.root / "real/a.txt").read_text(), "original\n")
+        self.assertFalse((self.root / "tmp").exists() or (self.root / "home").exists())
 
     def test_the_task_says_what_and_for_whom_but_not_why(self):
         self.project()
@@ -240,16 +566,47 @@ class Closed(Case):
         self.assertIn("web/node_modules/ours.js", self.seen()["files"])
         self.assertNotIn("theirs.js", " ".join(self.seen()["files"]))
 
+    def program(self, home, name, *beside):
+        for one in (name, *beside):
+            (home / one).parent.mkdir(parents=True, exist_ok=True)
+            (home / one).write_text("#!/bin/sh\n")
+        (home / name).chmod(0o755)
+
     def test_programs_open_only_themselves(self):
         home = self.box / "home"
-        for name in (".local/bin/uv", ".local/share/pnpm/pnpm", ".nvm/versions/node/v1/bin/node", "bin/php"):
-            (home / name).parent.mkdir(parents=True, exist_ok=True)
-            (home / name).write_text("#!/bin/sh\n")
-            (home / name).chmod(0o755)
-        path = ":".join(str((home / n).parent) for n in (".local/bin/uv", ".local/share/pnpm/pnpm", ".nvm/versions/node/v1/bin/node", "bin/php"))
-        code = f"import importlib.util as u,json,pathlib; s=u.spec_from_file_location('r',{str(SCRIPT)!r}); m=u.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(m.tools(pathlib.Path('/nowhere'))))"
-        done = subprocess.run([sys.executable, "-c", code], env={**self.env, "HOME": str(home), "PATH": path}, capture_output=True, text=True)
-        self.assertEqual([p[len(str(home)):] for p in json.loads(done.stdout)], ["/.local/bin/uv", "/.local/share/pnpm/pnpm", "/.nvm/versions/node/v1", "/bin/php"])
+        self.program(home, ".local/bin/uv", ".local/lib/python3.12/site-packages/x.py")     # ~/.local holds keys as well
+        self.program(home, ".local/share/pnpm/pnpm")
+        self.program(home, ".nvm/versions/node/v1/bin/node", ".nvm/versions/node/v1/lib/node_modules/npm/index.js")
+        self.program(home, "bin/php")
+        self.assertEqual(self.tools(home, ".local/bin", ".local/share/pnpm", ".nvm/versions/node/v1/bin", "bin"), ["/.local/bin/uv", "/.local/share/pnpm/pnpm", "/.nvm/versions/node/v1", "/bin/php"])
+
+    def test_an_installed_program_is_open_as_a_whole_and_a_project_is_not(self):
+        for name, beside, expected in (("miniconda3/bin/python3", "miniconda3/lib/python3.12/os.py", ["/miniconda3"]), (".pyenv/shims/python3", ".pyenv/libexec/pyenv", ["/.pyenv"]),
+                                       ("work/other/bin/node", "work/other/config.py", ["/work/other/bin/node"]),
+                                       ("work/tool/bin/python3", "work/tool/pyvenv.cfg", ["/work/tool/bin", "/work/tool/lib", "/work/tool/pyvenv.cfg"])):
+            with self.subTest(name=name):
+                home = self.box / name.replace("/", "-")
+                self.program(home, name, beside)
+                self.assertEqual(self.tools(home, os.path.dirname(name)), expected)
+
+    def test_the_project_does_not_decide_what_is_open(self):
+        home = self.box / "home"
+        self.program(home, "work/mine/node_modules/.bin/deno", "work/mine/node_modules/pkg/.env")
+        self.program(home, "work/other/bin/python3", "work/other/lib/python3.12/os.py")
+        for name, target in (("dir", "work/other"), ("file", "work/other/lib/python3.12/os.py"), ("good", "work/other/bin/python3")):
+            (home / f"copy-{name}/.venv/bin").mkdir(parents=True)
+            (home / f"copy-{name}/.venv/bin/python").symlink_to(home / target)
+        self.assertEqual(self.tools(home, "work/mine/node_modules/.bin"), [])
+        self.program(home, ".deno/bin/deno")
+        self.assertEqual(self.tools(home, "work/mine/node_modules/.bin", ".deno/bin"), ["/.deno/bin/deno"])
+        self.assertEqual([self.tools(home, place=home / f"copy-{n}") for n in ("dir", "file", "good")], [[], [], ["/work/other"]])
+
+    def test_codex_itself_is_open(self):                           # it starts itself once more inside the sandbox
+        home = self.box / "home"
+        self.program(home, ".npm-global/lib/node_modules/@openai/codex/bin/codex.js")
+        (home / ".npm-global/bin").mkdir()
+        (home / ".npm-global/bin/codex").symlink_to("../lib/node_modules/@openai/codex/bin/codex.js")
+        self.assertIn("/.npm-global/lib/node_modules", self.tools(home, ".npm-global/bin"))
 
     def test_codex_is_started_closed(self):
         self.project()
@@ -297,12 +654,187 @@ class Safe(Case):
             self.assertIn("снимок не знает", self.call("undo", run, name, code=1))
         self.assertTrue((self.root / ".env").exists() and (self.root / "local.py").exists() and (self.fake / "plan.json").exists())
 
+    def test_undo_keeps_what_lay_there(self):
+        self.project(**{".gitignore": "local.txt\n", "src/a.py": "a = 1\n", "file": "x\n"})
+        self.put("local.txt", "only copy\n")
+        self.put("new.py")
+        run = self.start()
+        self.call("snap", run)
+        kept = lambda name: [p.read_text() for p in run.glob(f"undone/*/{name}")]
+        self.put("new.py", "written by the user meanwhile\n")
+        self.call("undo", run, "new.py")
+        self.assertEqual(((self.root / "new.py").read_text(), kept("new.py")), ("x = 1\n", ["written by the user meanwhile\n"]))
+        self.put(".gitignore", "")
+        self.assertIn("до исправления этого не было: local.txt", self.call("undo", run, "local.txt"))      # known only now
+        self.assertEqual(kept("local.txt"), ["only copy\n"])
+        (self.root / "file").unlink()
+        self.put("file/only.pdf", "only copy\n")
+        self.call("undo", run, "file")
+        self.assertEqual(((self.root / "file").read_text(), kept("file/only.pdf")), ("x\n", ["only copy\n"]))
+        (self.root / "src/a.py").unlink()
+        (self.root / "src").rmdir()
+        self.put("src", "only copy\n")
+        self.call("undo", run, "src/a.py")
+        self.assertEqual(((self.root / "src/a.py").read_text(), kept("src")), ("a = 1\n", ["only copy\n"]))
+        self.put("new.py", "twice named\n")
+        self.call("undo", run, "new.py", "./new.py")
+        self.assertIn("twice named\n", kept("new.py"))
+        for order in (("file", "file/file"), ("file/file", "file")):       # one name inside another
+            (self.root / "file").unlink()
+            self.put("file/file", f"{order}\n")
+            self.call("undo", run, *order)
+            self.assertEqual((self.root / "file").read_text(), "x\n")
+            self.assertIn(f"{order}\n", kept("file/file"))
+        for path in (self.root / "src/a.py", self.root / "src"):
+            path.unlink() if path.is_file() else path.rmdir()
+        (self.box / "outside").mkdir()
+        (self.box / "outside/a.py").write_text("of another project\n")
+        (self.root / "src").symlink_to(self.box / "outside")
+        self.call("undo", run, "src/a.py")
+        self.assertEqual(((self.root / "src/a.py").read_text(), (self.box / "outside/a.py").read_text()), ("a = 1\n", "of another project\n"))
+        self.assertIn(f"{run}/undone", self.call("finish", run))
+        self.assertEqual(kept("local.txt"), ["only copy\n"])
+
+    def test_undo_means_the_file_of_this_folder(self):
+        self.project(**{"src/a.py": "a = 1\n"})
+        self.put("src/a.py", "a = 2\n")
+        run = self.start("--paths", "a.py", cwd=self.root / "src")
+        self.call("snap", run)
+        self.put("src/a.py", "broken\n")
+        self.put("a.py", "mine\n")
+        self.call("undo", run, "a.py", cwd=self.root / "src")
+        self.assertEqual(((self.root / "src/a.py").read_text(), (self.root / "a.py").read_text()), ("a = 2\n", "mine\n"))
+        (self.root / "src/a.py").unlink()                          # and still does when the file is gone
+        self.call("undo", run, "a.py", cwd=self.root / "src")
+        self.assertEqual(((self.root / "src/a.py").read_text(), (self.root / "a.py").read_text()), ("a = 2\n", "mine\n"))
+        (self.root / "src/a.py").unlink()
+        self.start("--paths", "a.py", cwd=self.root / "src")
+        self.assertIn("Файлы: src/a.py", self.said)
+        self.put("src/b.py")
+        run = self.start("--loop", "--paths", "a.py", "src/b.py", cwd=self.root / "src")
+        self.assertIn("Файлы: src/a.py, src/b.py", self.said)
+        self.assertIn("src/typo.py", self.call("start", "--paths", "a.py", "typo.py", cwd=self.root / "src", code=1))
+        self.call("review", run)
+        self.put("src/b.py", "y = 1\n")
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "src/b.py::y", cwd=self.root / "src")
+        self.assertEqual(json.loads((run / "run.json").read_text())["rounds"][0]["fixed"], ["src/b.py::y"])
+
+    def test_without_git_a_file_is_named_before_it_is_fixed(self):
+        self.bare(**{"tool.py": "tool = 1\n", "helper.py": "".join(f"v{i} = {i}\n" for i in range(150)), "other.py": "other = 1\n"})
+        run = self.start("--loop", "--files", "tool.py")
+        self.call("review", run)
+        self.put("sub/private.txt")
+        for folder in (self.root, self.root / "sub"):
+            self.assertIn("по именам", self.call("snap", run, ".", cwd=folder, code=1))
+        self.call("snap", run, "helper.py")
+        self.put("helper.py", "broken\n")
+        self.call("undo", run, "helper.py")
+        self.assertIn("v149 = 149", (self.root / "helper.py").read_text())
+        self.put("helper.py", (self.root / "helper.py").read_text() + "fixed = 1\n")
+        self.put("other.py", "other = 2\n")                       # forgotten: its former text is nowhere
+        said = self.call("close", run, "--scenarios", "1/1", "--fixed", "helper.py::fixed", "other.py::other")
+        self.assertIn("ЕЩЁ КРУГ", said)
+        self.assertIn("добавили 1 строк", said)
+        self.assertIn("снимок не знает", self.call("undo", run, "other.py", code=1))
+        self.assertTrue((self.root / "other.py").exists())
+        self.call("review", run)
+        self.assertIn("+fixed = 1", self.seen()["diff"])
+        self.assertNotIn("v7 = 7", self.seen()["diff"])
+        self.assertIn("+other = 2", self.seen()["diff"])
+        (self.root / "helper.py").unlink()
+        self.call("snap", run, "helper.py", "tool.py")             # known already: what it was stays in the history
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "helper.py::all")
+        self.call("review", run)
+        self.assertIn("deleted file", self.seen()["diff"])
+
+    def test_without_git_a_file_of_the_fix_does_not_vanish_silently(self):
+        self.bare(**{"tool.py": "tool = 1\n"})
+        run = self.start("--loop", "--files", "tool.py")
+        self.call("review", run)
+        self.call("snap", run, "extra.py")
+        self.put("extra.py")
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "extra.py::x")
+        self.call("review", run)
+        (self.root / "extra.py").unlink()
+        self.call("snap", run, "extra.py")
+        self.assertIn("--fixed пуст", self.call("close", run, "--scenarios", "1/1", code=1))
+
+    def test_a_name_of_a_copy_is_only_a_name(self):
+        self.project()
+        self.put("new.py")
+        self.put("scratch/only.txt", "only copy\n")
+        run = self.start()
+        for name in (self.root / "scratch", "..", "../..", "codex"):
+            self.call("prepare", run, name, code=1)
+        self.assertTrue((self.root / "scratch/only.txt").exists() and (run / "run.json").exists())
+
+    def test_started_from_a_git_hook(self):
+        self.project()
+        self.put("app.py", "staged = 1\n")
+        self.git("add", "app.py")
+        self.put("app.py", "later = 1\n")
+        self.put("new.py")
+        self.env["GIT_INDEX_FILE"], self.env["GIT_DIR"] = str(self.root / ".git/index"), str(self.root / ".git")
+        run = self.start()
+        self.call("review", run)
+        del self.env["GIT_INDEX_FILE"], self.env["GIT_DIR"]
+        self.assertEqual((self.git("show", ":app.py"), self.git("ls-files")), ("staged = 1\n", "AGENTS.md\napp.py\n"))
+        self.assertIn("+later = 1", self.seen()["diff"])
+
+    def test_texts_and_names_that_are_not_utf_8(self):
+        self.project()
+        odd = os.fsencode(self.root) + b"/\xef\xf0\xe8.php"
+        Path(os.fsdecode(odd)).write_bytes("// привет\n".encode("cp1251"))
+        run = self.start("--loop")
+        self.call("review", run)
+        self.call("snap", run)
+        Path(os.fsdecode(odd)).write_bytes("// пока\n".encode("cp1251"))
+        for command in (("diff", run), ("close", run, "--scenarios", "1/1", "--fixed", os.fsdecode(odd) + "::x"), ("review", run), ("status", run)):
+            self.call(*command)
+
+    def test_an_unreadable_change_is_not_a_clean_one(self):
+        self.project(**{"config.py": "old = 1\n"})
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.put("config.py", "old = 2\n")
+        (self.root / "config.py").chmod(0)
+        self.assertIn("Снимок кода не получился", self.call("close", run, "--scenarios", "1/1", code=1))
+
+    def test_a_folder_nobody_can_write_to_does_not_stay(self):
+        self.project()
+        self.put("new.py")
+        run = self.start()
+        for name in ("opus", "judge"):
+            self.call("prepare", run, name)
+            (run / f"copies/{name}/closed").mkdir()
+            (run / f"copies/{name}/closed/a").write_text("a")
+            (run / f"copies/{name}/closed").chmod(0o555)
+        self.call("prepare", run, "opus")
+        self.call("finish", run)
+        self.assertFalse((run / "copies").exists())
+
     def test_a_failed_snapshot_is_not_silent(self):
         self.project()
         self.put("new.py")
         run = self.start()
         (run / "shadow.git/index.lock").write_text("")
         self.assertIn("Снимок кода не получился", self.call("snap", run, code=1))
+
+    def test_an_update_does_not_break_a_run_that_has_begun(self):      # the skill is one for all sessions, and a run lasts for hours
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.put("app.py", "y = 1\n")
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y")
+        former = json.loads((run / "run.json").read_text())
+        for name in ("paths", "attempts", "tried", "prepared", "coded", "shown", "asked"):
+            del former[name]
+        (run / "run.json").write_text(json.dumps({**former, "rounds": [{"fixed": ["app.py::y"], "scenarios": "1/1", "verdict": "ЕЩЁ КРУГ"}]}))
+        self.call("undo", run, "app.py")
+        self.assertIn("return sum(a)", (self.root / "app.py").read_text())
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
 
     def test_finish_leaves_only_the_log(self):
         self.project()
@@ -378,6 +910,167 @@ class Rounds(Case):
             self.assertIn("ЧИНИТЬ", self.call("close", run, "--scenarios", "1/2", "--fixed", "app.py::total"))
         self.assertIn("СТОП", self.call("close", run, "--scenarios", "1/2", "--fixed", "app.py::total"))
 
+    def test_places_are_remembered_between_the_attempts(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.fix(1)
+        self.assertIn("ЧИНИТЬ", self.call("close", run, "--scenarios", "1/2", "--fixed", "app.py::total"))
+        self.assertIn("ЧИНИТЬ", self.call("close", run, "--scenarios", "1/2"))      # nothing new was fixed, nothing new to name
+        self.fix(2)
+        self.assertIn("--fixed пуст", self.call("close", run, "--scenarios", "2/2", code=1))
+        self.assertIn("СТОП: в третий раз чинится одно и то же место: app.py::total", self.call("close", run, "--scenarios", "2/2", "--fixed", "app.py::total", "app.py::total"))
+
+    def test_a_change_of_settings_is_a_change(self):
+        for name in ("package.json", "requirements.txt", "poetry.lock"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.project(**{name: "a\n"})
+                self.put("new.py")
+                run = self.start("--loop")
+                self.call("review", run)
+                self.put(name, "b\n")
+                self.assertIn(name, self.call("close", run, "--scenarios", "1/1", code=1))
+                self.put(name, "a\n")
+                self.put("notes.md", "a ticket\n")
+                self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+
+    def test_a_fix_nobody_may_see_is_not_called_reviewed(self):
+        self.project(**{".gitignore": "local.py\n"})
+        self.put("local.py")
+        self.put("new.py")
+        for name in ("local.py", ".env"):
+            run = self.start("--loop")
+            self.call("review", run)
+            self.put(name, "y = 2\n")
+            said = self.call("close", run, "--scenarios", "1/1", "--fixed", f"{name}::y")
+            self.assertIn("ГОТОВО", said)
+            self.assertIn("никто не смотрел", said)
+
+    def test_a_round_with_nothing_left_to_see_can_be_closed(self):
+        for form in (["--loop"], []):
+            with self.subTest(form=form):
+                self.setUp()
+                self.project()
+                self.put("new.py")
+                run = self.start(*form)
+                self.call("review", run)
+                self.put("local.json", "{}\n")
+                self.assertNotIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1", "--fixed", "local.json::x"))
+                self.assertIn("ещё не было ревью", self.call("close", run, "--scenarios", "1/1", code=1))
+                self.assertIn("Закрой круг", self.call("review", run, "--hide", "local.json", code=1))
+                self.assertIn("никто не смотрел", self.call("close", run, "--scenarios", "1/1"))
+                self.assertEqual([r["fixed"] for r in json.loads((run / "run.json").read_text())["rounds"]], [["local.json::x"]])      # counted once
+
+    def test_a_verdict_is_final(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        said = [self.call("close", run, "--scenarios", "0/1").split(":")[0] for _ in range(3)]
+        self.assertEqual(said, ["ЧИНИТЬ", "ЧИНИТЬ", "СТОП"])
+        self.assertIn("Круги закончены", self.call("close", run, "--scenarios", "0/1", code=1))
+
+    def test_going_back_to_a_round_keeps_its_attempts(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.call("snap", run)
+        for _ in range(2):
+            self.assertIn("ЧИНИТЬ", self.call("close", run, "--scenarios", "0/1"))
+        self.put("app.py", "y = 1\n")
+        self.assertIn("ЕЩЁ КРУГ", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y"))
+        self.call("undo", run, "app.py")
+        self.assertIn("Закрой круг", self.call("review", run, code=1))
+        self.assertIn("СТОП", self.call("close", run, "--scenarios", "0/1"))
+
+    def test_what_was_tried_belongs_to_one_round(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.put("app.py", "y = 1\n")
+        self.assertIn("ЧИНИТЬ", self.call("close", run, "--scenarios", "0/1", "--fixed", "app.py::y"))
+        self.put("app.py", "y = 2\n")
+        self.assertIn("ЕЩЁ КРУГ", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y"))
+        self.call("review", run)                                   # a new round begins with nothing tried and with all its attempts
+        for verdict in ("ЧИНИТЬ", "ЧИНИТЬ", "СТОП"):
+            self.assertIn(verdict, self.call("close", run, "--scenarios", "0/1"))
+        self.assertEqual([r["fixed"] for r in json.loads((run / "run.json").read_text())["rounds"]], [["app.py::y", "app.py::y"], []])
+
+    def test_one_fix_taken_back_and_one_hidden(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.call("snap", run)
+        self.put("app.py", "y = 1\n")
+        self.put("local.json", "{}\n")
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y", "local.json::x")
+        self.call("undo", run, "app.py")
+        self.assertIn("Закрой круг", self.call("review", run, "--hide", "local.json", code=1))
+        self.assertIn("никто не смотрел", self.call("close", run, "--scenarios", "1/1"))
+        self.assertEqual(json.loads((run / "run.json").read_text())["rounds"][0]["fixed"], ["local.json::x"])
+
+    def test_the_wrong_name_of_a_fix_does_not_end_the_loop(self):
+        self.project(**{"other.py": "z = 1\n"})
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.put("app.py", "y = 1\n")
+        self.assertIn("app.py", self.call("close", run, "--scenarios", "1/1", "--fixed", "other.py::z", code=1))
+        self.assertIn("ЕЩЁ КРУГ", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y"))
+
+    def test_fixes_in_a_marked_file_count(self):
+        self.project()
+        self.git("update-index", "--skip-worktree", "app.py")
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        for n, (scenarios, verdict) in enumerate((("0/1", "ЧИНИТЬ"), ("0/1", "ЧИНИТЬ"), ("1/1", "СТОП"))):
+            self.put("app.py", f"y = {n}\n")
+            self.assertIn(verdict, self.call("close", run, "--scenarios", scenarios, "--fixed", "app.py::y"))
+
+    def test_a_fix_that_was_taken_back_is_no_fix(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.call("snap", run)
+        self.put("app.py", "broken\n")
+        self.assertIn("ЕЩЁ КРУГ", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total"))
+        self.call("undo", run, "app.py")
+        self.assertIn("Закрой круг", self.call("review", run, code=1))
+        self.assertIn("чинить больше нечего", self.call("close", run, "--scenarios", "1/1"))
+        run = self.start("--loop")
+        self.call("review", run)
+        self.put("extra.py")
+        self.call("close", run, "--scenarios", "0/1", "--fixed", "extra.py::x", ".env::KEY")
+        (self.root / "extra.py").unlink()
+        said = self.call("close", run, "--scenarios", "1/1")       # one was taken back, the other is out of our sight
+        self.assertIn("никто не смотрел", said)
+        self.assertEqual(json.loads((run / "run.json").read_text())["rounds"][0]["fixed"], [".env::KEY"])
+
+    def test_hidden_fixes_do_not_escape_the_limits(self):
+        self.project(**{"auth.json": "{}\n"})
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.put("auth.json", "{1}\n")
+        self.assertIn("СТОП", self.call("close", run, "--scenarios", "1/1", "--fixed", *["auth.json::x"] * 3))
+
+    def test_a_copy_of_an_old_round_is_no_review_of_the_next(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("prepare", run, "judge")
+        self.call("review", run)
+        self.fix(1)
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total")
+        self.assertIn("не было", self.call("reviewed", run, "judge", "--findings", 0, code=1))
+
     def test_critical_loop_needs_two_reviewers_who_see_the_same(self):
         self.project(critical="да")
         self.put("new.py", "fresh = 1\n")
@@ -420,13 +1113,21 @@ class Path_(Case):
     def test_short_and_full(self):
         self.project(**{"notes.md": "old\n"})
         for text, name, short in (("x = 1\n", "a.py", True), ("DELETE FROM users\n", "a.py", False), ("author = 1\n", "a.py", True), ("about the token and the password\n", "notes.md", True),
-                                  ("x = 1\n", "auth.py", False), ("".join(f"v{i} = 1\n" for i in range(101)), "a.py", False), ("".join(f"v{i} = 1\n" for i in range(101)), "tests/test_a.py", True)):
+                                  ("if user.is_authorized: pass\n", "a.py", False), ("raise Unauthorized()\n", "a.py", False), ("authors = author.authority\n", "a.py", True), ("run('UPDATE users\n  SET admin = 1')\n", "a.py", False), ("  SET credits = credits - 2\n", "a.py", False), ("names = set()\n", "a.py", True),
+                                  ("os.remove(path)\n", "a.py", False), ("User.objects.all().delete()\n", "a.py", False), ("x = 1\n", "auth.py", False), ("".join(f"v{i} = 1\n" for i in range(101)), "a.py", False), ("".join(f"v{i} = 1\n" for i in range(101)), "tests/test_a.py", True)):
             with self.subTest(name=name, text=text[:20]):
                 self.git("checkout", "-q", ".")
                 self.git("clean", "-qfd")
                 self.put(name, text)
                 self.start()
                 self.assertIn("Путь: короткий" if short else "Путь: полный", self.said)
+
+    def test_deleted_code_counts_as_well(self):
+        self.project(**{"big.py": "".join(f"v{i} = {i}\n" for i in range(150))})
+        (self.root / "big.py").unlink()
+        self.start()
+        self.assertIn("Изменение: 150 строк", self.said)
+        self.assertIn("Путь: полный", self.said)
 
 
 class Limits(Case):
@@ -466,6 +1167,11 @@ class Limits(Case):
         for plan, code, word in (({"error": "stream disconnected"}, 3, "stream disconnected"), ({"error": "You've hit your usage limit"}, 4, "usage limit"), ({"commands": 0}, 3, "не открыв ни одного файла")):
             self.plan(**plan)
             self.assertIn(word, self.call("review", run, code=code))
+        self.plan(exit=1, output="bwrap: execvp codex: No such file or directory")
+        self.assertIn("bwrap: execvp codex", self.call("review", run, code=3))
+        for odd in ([{}], {}, "none"):
+            self.plan(findings=odd)
+            self.call("review", run, code=3)
         self.assertIn("ещё не было ревью", self.call("close", run, "--scenarios", "1/1", code=1))
         self.plan(five=None)                                      # limits unknown: go on
         self.assertIn("узнать не удалось", self.call("review", run))

@@ -26,7 +26,7 @@ if sys.argv[1] == "app-server":
 else:
     arguments = sys.argv[1:]
     place = Path(arguments[arguments.index("-C") + 1])
-    git = lambda *a: subprocess.run(["git", *a], cwd=place, capture_output=True, text=True).stdout
+    git = lambda *a: subprocess.run(["git", *a], cwd=place, capture_output=True, text=True, errors="surrogateescape").stdout
     seen = {"arguments": arguments, "task": sys.stdin.read(), "diff": git("diff", "HEAD~1", "HEAD"), "commits": git("log", "--all", "--format=%s").split(), "objects": git("rev-list", "--all", "--objects"),
             "files": sorted(str(p.relative_to(place)) for p in place.rglob("*") if p.is_file() and ".git/" not in str(p))}
     (box / f"seen-{len(list(box.glob('seen-*')))}.json").write_text(json.dumps(seen))
@@ -34,7 +34,7 @@ else:
         (place / plan["touch"]).write_text("changed by the reviewer")
     time.sleep(plan.get("sleep", 0))
     for _ in range(plan.get("commands", 3)):
-        print(json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}))
+        print(json.dumps({"type": "item.completed", "item": {"type": "command_execution", "exit_code": plan.get("exit", 0), "aggregated_output": plan.get("output", "")}}))
     if plan.get("error"):
         print(json.dumps({"type": "turn.failed", "error": {"message": plan["error"]}}))
         sys.exit(1)
