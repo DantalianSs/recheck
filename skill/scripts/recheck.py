@@ -109,7 +109,8 @@ HEAVY = ["node_modules", ".venv", "venv"]         # dependencies; "vendor" too, 
 VENDOR = ["autoload.php", "composer", "modules.txt", "bundle"]
 PACKAGES = re.compile(r"(?:.*/)?site-packages/(?P<python>[^/]+)|(?:.*/)?node_modules/(?P<npm>(?:@[^/]+/)?[^/]+)|(?:.*?/)??vendor/(?P<composer>[^/]+/[^/]+)", re.I)          # where a package begins, and its name
 # What git ignores is private, but not this: it is built from code that can be seen, and without it a package does not start.
-BUILT = re.compile(r"(^|/)(dist|build|generated)/|(^|/)_*version_*\.\w+$|_pb2(_grpc)?\.pyi?$|\.(so|pyd|dll|dylib|mo)$", re.I)
+BUILT = re.compile(r"(^|/)(dist([-_.][^/]*)?|build|generated)/.*\.([cm]?js|css|py)$|(^|/)_*version_*\.\w+$|_pb2(_grpc)?\.pyi?$|\.(so|pyd|dll|dylib|mo|map|d\.ts)$", re.I)
+OUTPUT, COMPILED = re.compile(r"(^|/)(dist([-_.][^/]*)?|build|generated)(/|$)", re.I), re.compile(r"(^|/)(lib|out|es|esm|cjs|umd|types)$", re.I)       # and all that lies in such a folder when git ignores it as a whole; the second kind only in packages of npm
 PAPERS = re.compile(r"(^|/)(tests?|__tests__|spec|fixtures?|e2e)(/|$)|(\.|_|-)(test|spec)\.\w+$|(^|/)test_[^/]+$|\.(md|snap|svg)$")
 NOT_CODE = re.compile(PAPERS.pattern + r"|\.(txt|lock|json|csv)$|(^|/)pnpm-lock\.yaml$")      # not counted as lines, but a change in package.json is a change
 # Money, data, access: a change that touches these never takes the short way.
@@ -457,6 +458,19 @@ class Shadow:
         os.replace(self.git / "exact.new", self.git / "exact.zip")
         return self.edit(tree, rights)
 
+    def unlike(self, shown, tree):
+        """Of the shown files those that are shown otherwise than they lie on the disk: a filter takes a password out of them, git was told not to notice local changes, or it is a link to what is not shown."""
+        rows, asked, found, base = self.rows(tree), collections.defaultdict(list), set(), os.path.realpath(self.root)
+        for name in {*self.still, *self.filters(list(rows))}:
+            if name in rows and rows[name][0].startswith("100") and (self.root / name).is_file():
+                asked[rows[name][2]].append(name)
+        for blob, text in self.texts(sorted(asked)):
+            for name in asked[blob]:
+                path = Path(deep(self.root / name))
+                if not len(text) <= 2 * path.stat().st_size <= 4 * len(text) or path.read_bytes().replace(b"\r\n", b"\n") != text.replace(b"\r\n", b"\n"):           # a large file is not even read
+                    found.add(name)
+        return found | {n for n in shown if n in rows and rows[n][0] == "120000" and relative(os.path.realpath(self.root / n), base) not in shown - found}
+
     def lay(self, name, tree):
         """Returns this file as it lay on the disk in the state that "exact" has kept."""
         (mode, _, blob), key, path = self.rows(tree)[name], name.encode("utf-8", "surrogateescape").hex(), Path(deep(self.root / name))
@@ -482,7 +496,7 @@ class Shadow:
     def dark(self, shown, *trees):
         """Files of the project that the reviewer does not get: first those that we close, then those that git ignores. Of whole ignored folders nothing is said."""
         ignored = self.call("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z").split("\0") if self.run.data["git"] else []
-        return {*(n for tree in trees for n in self.files(tree)), *self.others, *self.run.data["coded"]} - shown, {n for n in ignored if n and n[-1] != "/"} - shown
+        return {*(n for tree in trees for n in self.files(tree)), *self.others, *self.run.data["coded"]} - shown, {n for n in ignored if n and n[-1] != "/" and not vendored(self.root, n)} - shown
 
     def diff(self, *arguments):
         return self.call("diff", "--no-ext-diff", "--no-color", "--no-renames", *arguments)
@@ -884,6 +898,7 @@ def prepare(run, name, seen=False):
         closed = str(len(run.shadow.files(now)) - len(shown))
         shown |= {n for n in {*run.shadow.files(states["before"])} - shown if not os.path.lexists(root / n)}          # not one that was only taken out of git: it is private from now on
     folders = needed if megabytes <= COPY_LIMIT_MB else []
+    shown -= run.shadow.unlike(shown, now) if folders else set()
     keyed = run.shadow.keyed(before, now) | {*bring(root, place, folders, data["hide"], run.shadow.keys, twins(root, data["hide"], shown, *run.shadow.dark(shown, before, now)) if folders else None)}
     out("git", "read-tree", "HEAD", cwd=place, env=env)
     out("git", "update-index", "-q", "--refresh", cwd=place, env=env, nothing=1)
@@ -943,25 +958,30 @@ def copy(source, target, holds, longest):
 
 
 def twins(root, hide, shown, closed, ignored):
-    """Among the packages the project itself may lie once more: "pip install ." puts all of it there. Such a file is closed when its source in the project is; one that lies in another place is known by its text.
-    What others have made stays as it is, whatever its name: pip writes down where it has taken a package from, npm and Composer know a package by the name in its manifest."""
+    """Among the packages the project itself may lie once more: "pip install ." puts all of it there. The text of a closed file is closed there too, whoever has brought it.
+    It may have changed since, so a file is judged by the place in the project it comes from as well. For that a package has to be known: pip keeps the names of folders
+    and writes down what it has taken from somewhere else, npm and Composer go by the name in a manifest."""
     above = lambda name: [*(name[:m.start()] for m in re.finditer("/", name)), name]            # the folders where it lies, from the top down, and itself
-    last, size = lambda name: name.lower().rpartition("/")[2], lambda path: os.path.getsize(path) if os.path.isfile(path) else 0
-    names, homes, texts = sorted(shown | closed), collections.defaultdict(set), collections.defaultdict(list)
+    base = os.path.realpath(deep(root))
+    last, size = lambda name: name.lower().rpartition("/")[2], functools.lru_cache(maxsize=None)(lambda path: os.path.getsize(path) if os.path.isfile(path) else 0)
+    paper = lambda name: os.path.splitext(name)[1].lower()[1:] in {*PERSONAL, "sql"}                      # a table is private even where all the rest is built
+    names, homes, texts = sorted(shown | closed), collections.defaultdict(set), collections.defaultdict(lambda: collections.defaultdict(list))
     for name in names:
         for part in above(name):
-            homes["python", last(part)].add(part)
+            homes["python", last(part)].add(part if part == name else part + "/")
         if kind := {"package.json": "npm", "composer.json": "composer"}.get(last(name)):
+            home = name[:name.rfind("/") + 1]                     # "" is the whole project
             with contextlib.suppress(OSError, KeyError, TypeError):
-                homes[kind, str(parse((root / name).read_text(encoding="utf-8-sig", errors="replace"))["name"]).lower()].add(name.rpartition("/")[0])
-    for name in [*closed, *(name for name in ignored if not BUILT.search(name))]:
-        texts[last(name), size(deep(root / name))].append(name)
+                homes[kind, str(parse((root / name).read_text(encoding="utf-8-sig", errors="replace"))["name"]).lower()].add(home)
+    for name in [*closed, *(name for name in ignored if paper(name) or not BUILT.search(name) and not re.search(r"\.[cm]?js$", name))]:         # compiled JavaScript is often the same in ours and in others
+        texts[last(name)][size(deep(root / name))].append(name)
     seen = {part.lower() for name in shown for part in above(name)}
     dark = {name.lower() for name in closed} - seen               # where the case of letters means nothing, both may be one file
+    single = {part.lower() for name in ignored for part in above(name)}
 
-    def alike(name, path):
+    def alike(name, path):                                        # an empty line or "{}" lies in half of all packages
         with contextlib.suppress(OSError):
-            return size(path) > 0 and filecmp.cmp(deep(root / name), path, shallow=False)
+            return 4 < size(path) == size(deep(root / name)) and filecmp.cmp(deep(root / name), path, shallow=False)
         return False
 
     @functools.lru_cache(maxsize=None)
@@ -980,29 +1000,28 @@ def twins(root, hide, shown, closed, ignored):
         """The places in the project that this folder of a package may have been made from: those that have most files in common with it. Several packages may share the folder above."""
         common = {}
         for home in homes.get((kind, title), ()):
-            start = home + inner
-            near = names[bisect.bisect_left(names, start):bisect.bisect_left(names, start + "0")]          # "0" comes right after "/"
-            common[home] = sum(os.path.exists(package + n[len(home):].replace("/", os.sep)) for n in near if n == start or n.startswith(start + "/"))
+            near = names[bisect.bisect_left(names, home + inner):bisect.bisect_left(names, home + inner + chr(sys.maxunicode))]
+            common[home] = sum(os.path.exists(package + n[len(home):].replace("/", os.sep)) for n in near)
         best = [home for home, count in common.items() if count == max(common.values()) > 0]
-        return best or (origins(kind, title, package, inner.rpartition("/")[0]) if inner else [])
+        return best or (origins(kind, title, package, inner[:inner[:-1].rfind("/") + 1]) if inner else [])
 
     def shut(name, kind):
-        """Would the reviewer be refused this file of the project?"""
+        """Would the reviewer be refused this file of the project? In a folder that is a link the files behind it count."""
+        name = relative(os.path.realpath(deep(root / name)), base)
         first = next((part for part in above(name) if part.lower() not in seen), "")            # a folder of which nothing is shown says it for all that lies in it
-        return hidden(name, hide) or name.lower() in dark or kind == "python" and first != "" and not BUILT.search(name) and os.path.lexists(deep(root / first))
+        source = {name.lower()[:-2] + end for end in ("ts", "tsx") if name.lower().endswith("js")} & seen           # compiled right beside it
+        built = source or BUILT.search(name) or first.lower() not in single and (OUTPUT.search(first) or kind == "npm" and COMPILED.search(first))
+        return hidden(name, hide) or name.lower() in dark or first != "" and (paper(name) or not built and os.path.lexists(deep(root / first)))
 
     def twin(name, path):
-        found = PACKAGES.match(name)
-        kind, sources = found.lastgroup if found else "", []
+        found, kind, sources, same = PACKAGES.match(name), "", [], texts.get(last(name))
         if found:
-            inside, rest = name[found.start(kind):], name[found.end():]
-            if kind == "python" and inside in strangers(path[:-len(inside) - 1]):
-                return False
-            sources = [home + rest for home in origins(kind, found[kind].lower(), path[:len(path) - len(rest)], rest.rpartition("/")[0])]
-        open_ = [source for source in sources if source.lower() in seen]
-        if any(shut(source, kind) for source in sources):
-            return not any(alike(source, path) for source in open_)
-        return not open_ and any(alike(one, path) for one in texts.get((last(name), size(path)), ()) if kind == "python" or one in closed)
+            kind, inside, rest = found.lastgroup, name[found.start(found.lastgroup):], name[found.end():].lstrip("/")
+            if kind != "python" or inside not in strangers(path[:-len(inside) - 1]):
+                sources = [home + rest for home in origins(kind, found[kind].lower(), path[:len(path) - len(rest)], rest[:rest.rfind("/") + 1])]
+        if any(shut(source, kind) for source in sources) or same and any(alike(one, path) for one in same.get(size(path), ())):
+            return not any(alike(one, path) for one in homes.get(("python", last(name)), ()) if one.lower() in seen)          # unless the reviewer sees this text anyway
+        return False
     return twin
 
 
@@ -1020,11 +1039,11 @@ def bring(root, place, folders, hide, keys, twin):
             real, ours = os.path.realpath(root / folder), [p for p in hide if os.path.basename(folder) + "/" in p]
             source, target = deep(real), deep(place / folder)
             os.makedirs(target, exist_ok=True)
-            for name, entry in walk(source):
+            for name, entry in walk(source, lambda n: n.rpartition("/")[2] not in (".git", ".cache", "__pycache__")):              # the history of a package may be that of the project
                 own, new, link = f"{folder}/{name}", target + entry.path[len(source):], linked(entry)
                 if os.path.isdir(entry.path) if link else entry.is_dir(follow_symlinks=False):
                     pass
-                elif secret(own) and entry.name != "cacert.pem" or "/.cache/" in own or "/__pycache__/" in own or twin(own, entry.path) or any(covers(p, own) for p in (ours + masks if {*PERSONAL, "sql"} & {*name.lower().split(".")[1:]} else ours)) or "/" not in name and private(Path(entry.path)):
+                elif secret(own) and entry.name != "cacert.pem" or entry.name == ".git" or twin(own, entry.path) or any(covers(p, own) for p in (ours + masks if {*PERSONAL, "sql"} & {*name.lower().split(".")[1:]} else ours)) or "/" not in name and private(Path(entry.path)):
                     continue
                 if link:
                     with contextlib.suppress(OSError):

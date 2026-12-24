@@ -564,14 +564,14 @@ class Closed(Case):
             ".gitignore": ".venv\nnode_modules\n/vendor/*\n!/vendor/.gitkeep\nprivate/\ndist/\n_version.py\n*_pb2.py\n*.so\n*.xlsx\nlocal.*\npackages/**/index.js\nsix.py\n", "src/app/__init__.py": "", "src/app/main.py": "a = 1\n", "src/app/gone.py": "P = 1\n", "src/app/old.py": "o = 1\n",
             "src/app/taken_out.py": "P = 1\n", "src/app/settings.py": "P = 1\n", "examples/app/settings.py": "s = 1\n", "samples/app/main.py": "m = 1\n", "samples/util/settings.py": "P = 1\n", "samples/util/__init__.py": "", "src/keys/__init__.py": "", "src/keys/settings.py": "P = 1\n",
             "src/single.py": "s = 1\n", "tools/run.py": "r = 1\n", "samples/run.py": "z = 1\n", "src/app/clients/util/__init__.py": "", **{f"parts/one/acme/one/{name}.py": "" for name in "abc"}, "parts/two/acme/two/a.py": "", "parts/two/acme/two/conf.py": "P = 1\n", "config/README.md": "how\n", "config/production.json": "{}", "packages/core/package.json": '\ufeff{"name": "@acme/core-lib"}', "packages/core/composer.json": '{"name": "acme/core"}', "packages/core/conf.js": "new\n"})
-        for path, text in {"src/app/private/data.py": "P = 1\n", "src/app/local.py": "P = 1\n", "src/app/clients.xlsx": "P\n", "src/app/_version.py": "v = 1\n", "src/app/api_pb2.py": "g = 1\n", f"src/app/{built}": "\0", "packages/core/dist/main.js": "d\n", "packages/core/index.js": "i\n", "packages/core/scan.pdf": "P\n", "scripts/six.py": "own = 1\n"}.items():
+        for path, text in {"src/app/private/data.py": "P = 1\n", "src/app/local.py": "P = 1\n", "src/app/clients.xlsx": "P\n", "src/app/_version.py": "v = 1\n", "src/app/api_pb2.py": "g = 1\n", f"src/app/{built}": "\0", "packages/core/dist/main.js": "d\n", "packages/core/dist/words.json": "w\n", "packages/core/index.js": "i\n", "packages/core/scan.pdf": "P\n", "scripts/six.py": "own = 1\n"}.items():
             self.put(path, text)
         closed = {**{f"{site}/{name}": "P = 0\n" for name in ("app/gone.py", "app/taken_out.py", "app/local.py", "app/clients.xlsx", "app/private/data.py", "app/private/deep/more.py", "keys/__init__.py", "keys/settings.py", "keys/former.py", "single.py", "acme/two/conf.py")},
-                  **{f"{package}/{name}": "old\n" for package in ("node_modules/@acme/core-lib", "vendor/acme/core") for name in ("conf.js", "scan.pdf", "private/former.js")}}
+                  **{f"{package}/{name}": "old\n" for package in ("node_modules/@acme/core-lib", "vendor/acme/core") for name in ("conf.js", "scan.pdf", "private/former.js", "index.js")}}
         theirs = [f"{site}/util/__init__.py", f"{site}/util/settings.py", f"{site}/util/data/zones.txt", f"{site}/six.py"]
         open_ = {**{f"{site}/{name}": "" for name in ("app/__init__.py", "app/main.py", "app/old.py", "app/former.py", "app/_version.py", "app/api_pb2.py", f"app/{built}", "acme/one/a.py", "acme/one/b.py", "acme/one/c.py", "acme/two/a.py", "util-1.0.dist-info/METADATA")}, **{name: "" for name in theirs},
                  f"{site}/util-1.0.dist-info/RECORD": "".join(f"{name[len(site) + 1:]},sha256=x,1\r\n" for name in theirs), f"{site}/app-1.0.dist-info/direct_url.json": '{"dir_info": {}, "url": "file:///home/a/project"}', f"{site}/app-1.0.dist-info/RECORD": "app/gone.py,sha256=x,1\r\n",
-                 "node_modules/@acme/core-lib/package.json": '{"name": "@acme/core-lib"}', "node_modules/@acme/core-lib/dist/main.js": "d\n", "node_modules/@acme/core-lib/index.js": "i\n", "node_modules/config/package.json": '{"name": "config"}', "node_modules/config/README.md": "theirs\n",
+                 "node_modules/@acme/core-lib/package.json": '{"name": "@acme/core-lib"}', "node_modules/@acme/core-lib/dist/main.js": "d\n", "node_modules/@acme/core-lib/dist/words.json": "w\n", "node_modules/config/package.json": '{"name": "config"}', "node_modules/config/README.md": "theirs\n",
                  f"{site}/run.py": "r = 1\n", "vendor/autoload.php": "<?php\n", "vendor/composer/installed.json": "[]", "vendor/acme/core/composer.json": '{"name": "acme/core"}'}
         for path, text in {**closed, **open_}.items():
             self.put(path, text)
@@ -581,6 +581,43 @@ class Closed(Case):
         self.put("new.py")
         self.call("review", self.start())
         self.assertEqual([f for f in self.files() if f.startswith((".venv", "node_modules", "vendor"))], sorted(open_))
+
+    def test_a_closed_text_is_closed_whoever_has_put_it_among_the_packages(self):
+        """A wheel that pip has taken by its name, a package called otherwise than its folder, yarn that copies all there is and the history too: through none of them does a closed file come back.
+        Nor does what the reviewer is shown otherwise than it lies on the disk: a password that a filter takes out, local changes, the file behind a link."""
+        (self.box / "gitconfig").write_text('[filter "strip"]\n\tclean = sed s/=.*/=/\n\tsmudge = cat\n')
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.box / "gitconfig")
+        site, compiled = ".venv/lib/python3.12/site-packages", '"use strict";\nObject.defineProperty(exports, "__esModule", { value: true });\n'
+        self.project(more="- Закрыть от проверяющего: src/actual/secret.py, packages/core/settings.js, mine.js, legacy\n", **{
+            ".gitignore": ".venv\nnode_modules\n*.csv\nlocal.*\nprivate/\nlib/\nout/\n/src/types.js\n/old/same.py\n/packages/core/dist-cjs/*\n/packages/core/made.js\n/packages/debug/index.js\ndistricts/\n", ".gitattributes": "filtered.py filter=strip\n", "package.json": '{"name": "whole"}', "index.js": "1\n", "mine.js": "new\n", "example/package.json": "{}", "src/types.ts": "export type A = 1\n",
+            "src/actual/secret.py": "S = 1\n", "demo/mapped/secret.py": "shown = 1\n", "src/pkg/__init__.py": "p = 1\n", "src/pkg/quiet.py": "q = 1\n", "src/pkg/same.py": "s = 1\n", "src/pkg/calm.py": "c = 1\n", "src/pkg/filtered.py": "PW = 'x'\n", "src/pkg/plain/filtered.py": "PW =\n", "legacy/__init__.py": "\n", "common/tool.py": "t = 1\n",
+            "packages/core/package.json": '{"name": "@me/core"}', "packages/core/index.js": "1\n", "packages/core/settings.js": "newest\n", "packages/core/made.ts": "1\n", "packages/debug/package.json": '{"name": "@me/debug"}', "packages/debug/index.ts": "1\n", "src/pkg/distributors/__init__.py": "d = 1\n"})
+        for path, text in {"src/pkg/generated/clients.csv": "Alice\n", "src/pkg/local.py": "L = 1\n", "src/types.js": compiled, "old/same.py": "s = 1\n", "packages/core/local.json": "secret\n", "packages/core/private/notes.json": "new\n", "src/pkg/generated/local.json": "new\n", "src/pkg/out/users.json": "new\n",
+                           "src/pkg/lib/users.json": "new\n", "packages/core/lib/a.json": "a\n", "packages/core/dist-cjs/a.js": "a\n", "packages/core/es/local.json": "new\n", "packages/core/lib/clients.csv": "Alice\n", "src/pkg/odd.so": "\0new", "common/local.py": "new = 1\n", "packages/core/made.js": "m\n", "packages/core/out/a.json": "a\n",
+                           "packages/debug/index.js": "ours\n", "src/pkg/distributors/local.json": "new\n", "src/pkg/distributors/local.py": "new = 1\n", "src/pkg/districts/people.json": "new\n"}.items():
+            self.put(path, text)
+        (self.root / "src/pkg/linked.py").symlink_to("local.py")
+        (self.root / "src/pkg/now.py").symlink_to("same.py")
+        (self.root / "src/pkg/shared").symlink_to(os.path.join("..", "..", "common"), target_is_directory=True)
+        self.git("add", "src/pkg/linked.py", "src/pkg/now.py", "src/pkg/shared")
+        self.git("commit", "-qm", "a link to a file that git ignores, and one to a file that can be seen")
+        self.git("update-index", "--skip-worktree", "src/pkg/quiet.py", "src/pkg/calm.py")
+        self.put("src/pkg/quiet.py", "q = 'mine'\n")
+        closed = {f"{site}/wheel/secret.py": "S = 1\n", f"{site}/wheel/linked.py": "L = 1\n", f"{site}/mapped/secret.py": "S = 1\n", f"{site}/pkg/generated/clients.csv": "Bob\n", f"{site}/pkg/linked.py": "L = 1\n", f"{site}/pkg/quiet.py": "q = 'mine'\n", ".venv/share/pkg/local.py": "L = 1\n",
+                  f"{site}/pkg/filtered.py": "PW = 'x'\n", f"{site}/pkg/generated/local.json": "old\n", f"{site}/pkg/generated/former.json": "old\n", f"{site}/pkg/out/users.json": "old\n", f"{site}/pkg/lib/users.json": "old\n", "node_modules/@me/core/es/local.json": "old\n", "node_modules/another/local.json": "secret\n",
+                  "node_modules/@me/core/lib/clients.csv": "Bob\n", "node_modules/@former/core/settings.js": "newest\n", f"{site}/pkg/distributors/local.json": "old\n", f"{site}/pkg/distributors/local.py": "old = 1\n", f"{site}/pkg/districts/people.json": "old\n", f"{site}/pkg/odd.so": "\0old", f"{site}/pkg/shared/local.py": "old = 1\n", "node_modules/debug/.git": "gitdir: /home/a/project/.git\n", ".venv/src/theirs/.git/config": "[remote]\n",
+                  "node_modules/@me/core/settings.js": "old\n", "node_modules/@me/core/local.json": "old\n", "node_modules/@me/core/private/notes.json": "old\n", "example/node_modules/whole/mine.js": "old\n"}
+        open_ = {f"{site}/wheel/same.py": "s = 1\n", f"{site}/wheel-1.0.dist-info/RECORD": "".join(f"wheel/{name}.py,sha256=x,1\n" for name in ("__init__", "secret", "same", "linked")), f"{site}/pkg/__init__.py": "p = 1\n", "node_modules/debug/types.js": compiled,
+                 f"{site}/pkg/calm.py": "c = 1\n", f"{site}/pkg/shared/tool.py": "t = 0\n", f"{site}/pkg/now.py": "s = 1\n", f"{site}/pkg/plain/filtered.py": "PW =\n", f"{site}/wheel/__init__.py": "\n", "node_modules/@me/core/lib/a.json": "a\n", "node_modules/@me/core/dist-cjs/a.js": "a\n",
+                 "node_modules/@me/core/package.json": '{"name": "@me/core"}', "node_modules/@former/core/package.json": '{"name": "@former/core"}', "node_modules/core/package.json": '{"name": "core"}', "node_modules/core/index.js": "1\n", "node_modules/@me/core/made.js": "m\n", "node_modules/@me/core/out/a.json": "a\n",
+                 "node_modules/debug/package.json": '{"name": "debug"}', "node_modules/debug/index.js": "theirs\n", "node_modules/debug/logo.png": "theirs\n", f"{site}/pkg/distributors/__init__.py": "d = 1\n", "example/node_modules/whole/package.json": '{"name": "whole"}', "example/node_modules/whole/index.js": "1\n"}
+        for path, text in {**closed, **open_, "example/node_modules/whole/.git/HEAD": "ref: refs/heads/main\n", "example/node_modules/whole/.git/objects/aa/bb": "S = 1\n"}.items():
+            self.put(path, text)
+        self.put("new.py")
+        run = self.start()
+        self.call("prepare", run, "opus")
+        copy = run / "copies/opus"
+        self.assertEqual(sorted(p.relative_to(copy).as_posix() for folder in (".venv", "node_modules", "example/node_modules") for p in (copy / folder).rglob("*") if p.is_file()), sorted(open_))
 
     def test_a_copied_environment_belongs_to_the_copy(self):
         self.project(**{".gitignore": ".venv\n", "src/pkg/__init__.py": "where = __file__\n", "scripts/tool": "original\n"})

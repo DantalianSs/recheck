@@ -123,7 +123,7 @@ class Sandbox(Case):
         alone = self.box / "alone"                                # a program that is no part of an installed folder
         alone.mkdir()
         if WINDOWS:
-            shutil.copy(shutil.which("hostname"), alone / "deno.exe")
+            shutil.copy(Path(os.environ["SystemRoot"]) / "System32/hostname.exe", alone / "deno.exe")         # Git has one of its own, and that does not start in the sandbox
         else:
             (alone / "deno").write_text("#!/bin/sh\necho alone\n")
             (alone / "deno").chmod(0o755)
