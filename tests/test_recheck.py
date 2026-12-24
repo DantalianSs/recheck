@@ -350,6 +350,71 @@ class Closed(Case):
         self.assertIn("scan [1].PDF", self.said)
         self.assertIn("ничего не закрыли, проверь написание: нетакого", self.said)
 
+    def test_a_document_that_is_checked_is_shown_and_the_other_records_are_not(self):
+        records = {"docs/records/specs/T-1.md": "old rule\n", "docs/records/core.md": "why\n", "docs/plan.md": "why\n", ".env": "KEY=1\n"}
+        self.project(**records)
+        self.put("docs/records/specs/T-1.md", "new rule\n")
+        self.put("docs/records/core.md", "another reason\n")
+        spec = "docs/records/specs/T-1.md"
+        run = self.start("--open", spec)
+        self.assertIn(f"Файлы: {spec}\nПуть: текст", self.said)
+        self.assertIn(f"открыты по имени: {spec}\n", self.said)
+        self.call("prepare", run, "builder")
+        copy = run / "copies/builder"
+        self.assertIn("-old rule\n+new rule", self.git("diff", "HEAD~1", "HEAD", cwd=copy))
+        self.assertEqual(self.git("ls-files", cwd=copy).split(), ["AGENTS.md", "app.py", spec])
+        self.assertIn("--open ФАЙЛ", self.call("start", code=1))
+        self.git("add", "-A")
+        self.git("commit", "-qm", "the spec is in the main branch already")
+        self.assertIn("--files ФАЙЛ", self.call("start", "--open", spec, code=1))                          # nothing new in it
+        run = self.start("--files", spec, "--open", spec)
+        self.call("prepare", run, "builder")
+        self.assertIn("+new rule", self.git("diff", "HEAD~1", "HEAD", cwd=run / "copies/builder"))
+
+    def test_only_a_record_that_is_checked_itself_is_opened(self):
+        self.project(**{"docs/records/T-1.md": "rule\n", ".env": "KEY=1\n", "README.md": "how\n"})
+        self.put("docs/records/T-1.md", "new rule\n")
+        self.put(".env", "KEY=2\n")
+        for names in (["docs/records"], [".env"], ["docs/records/T-1.md", ".env"], ["docs/records/T-1.md", "--hide", "docs/records"]):
+            with self.subTest(names=names):                       # a folder, a secret, what the owner has closed
+                self.assertIn("Открыть нельзя", self.call("start", "--open", *names, code=1))
+        self.assertIn("Нет в проекте", self.call("start", "--open", "docs/records/T-2.md", code=1))
+        self.put("README.md", "how it works\n")
+        self.start("--paths", "README.md", "--open", "docs/records/T-1.md")
+        self.assertIn("Файлы: README.md, docs/records/T-1.md\nПуть: текст", self.said)
+        self.put("app.py", "x = 1\n")                             # for a review of code it is the reasons of the author
+        self.assertIn("отдельным запуском", self.call("start", "--paths", "app.py", "--open", "docs/records/T-1.md", code=1))
+
+    def test_a_list_of_files_opens_no_record(self):               # "name what is yours" is no wish to have it checked
+        self.project(**{"docs/records.md": "why\n", "README.md": "how\n"})
+        self.put("docs/records.md", "the reason of the author\n")
+        self.put("README.md", "how it works\n")
+        self.put("app.py", "x = 1\n")
+        for option in ("--paths", "--files"):
+            for name in ("app.py", "README.md"):
+                with self.subTest(option=option, name=name):
+                    run = self.start("--loop", option, name, "docs/records.md")
+                    self.assertIn("закрыто от проверяющего: docs/records.md", self.said)
+                    self.call("review", run)
+                    seen = self.seen()
+                    self.assertNotIn("docs/records.md", seen["files"])
+                    self.assertNotIn("the reason", seen["diff"])
+
+    def test_a_named_document_is_shown_under_its_former_name_too(self):
+        self.project(**{"docs/records/old.md": "one\ntwo\nthree\n"})
+        self.git("mv", "docs/records/old.md", "docs/records/new.md")
+        run = self.start("--open", "docs/records/old.md", "docs/records/new.md")
+        self.call("prepare", run, "builder")
+        self.assertIn("docs/records/{old.md => new.md}", self.git("diff", "--stat", "-M", "HEAD~1", "HEAD", cwd=run / "copies/builder"))
+
+    def test_a_record_is_opened_without_git_next_to_what_it_speaks_of(self):
+        self.bare(**{"docs/records/T-1.md": "run tool.py\n", "docs/records/core.md": "why\n", "tool.py": "x = 1\n"})
+        run = self.start("--files", "tool.py", "--open", "docs/records/T-1.md")
+        self.call("prepare", run, "builder")
+        self.assertEqual(self.git("ls-files", cwd=run / "copies/builder").split(), ["docs/records/T-1.md", "tool.py"])
+        self.start("--open", "docs/records/T-1.md")
+        self.assertIn("Файлы: docs/records/T-1.md\nПуть: текст", self.said)
+
     def test_plans_are_closed_and_pages_about_a_plan_are_not(self):
         pages = ["content/plan-pro.md", "content/plants.md", "content/plants/rose.md", "decisions-tree.md"]
         self.project(**{name: "why\n" for name in ("PLAN.md", "PLAN2.md", "PLANNING.md", "PLAN/step.md", "DECISIONS.md", *pages)})
@@ -1554,7 +1619,8 @@ class Rounds(Case):
         self.put("two.py", "a = 1\n")
         self.assertIn("two.py", self.call("close", run, "--scenarios", "1/1", code=1))
 
-    def test_once_looks_at_the_fixes_one_time(self):
+    def last(self):
+        """A run whose rounds are over and whose last fix nobody has seen yet."""
         self.project()
         self.put("new.py")
         run = self.start()
@@ -1564,7 +1630,175 @@ class Rounds(Case):
         self.assertIn("ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total"))
         self.call("review", run)
         self.fix(2)
-        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total"))
+        self.assertIn("ПОСЛЕДНИЙ ВЗГЛЯД", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total"))
+        return run
+
+    def look(self, run, *options):
+        """The second judge looks: what he is shown."""
+        self.call("prepare", run, "fixes", *options)
+        diff = self.git("diff", "HEAD~1", "HEAD", cwd=run / "copies/fixes")
+        self.assertIn("последний взгляд", self.call("reviewed", run, "fixes", "--findings", 1))
+        return diff
+
+    def test_once_looks_at_the_last_fixes_too(self):
+        run = self.last()
+        self.assertIn("Круги закончены", self.call("review", run, code=1))
+        self.assertIn("не видел: app.py", self.call("finish", run, code=1))
+        self.assertIn("Круги закончены: ПОСЛЕДНИЙ ВЗГЛЯД. Взглядов после этого: 0.", self.call("status", run))
+        diff = self.look(run)
+        self.assertIn("Взглядов после этого: 1.", self.call("status", run))
+        for part in ("-    return sum(a) + 1", "+    return sum(a) + 2"):
+            self.assertIn(part, diff)
+        self.call("finish", run)
+        self.assertIn("последний взгляд, проверял fixes: находок 1", (run / "log.md").read_text(encoding="utf-8"))
+
+    def test_after_the_last_look_only_a_leak_is_fixed_and_shown_again(self):
+        run = self.last()
+        self.look(run)
+        for n in (3, 4):
+            self.fix(n)
+            self.assertIn("не видел: app.py", self.call("finish", run, code=1))
+            self.assertIn("--urgent", self.call("prepare", run, "fixes", code=1))
+            diff = self.look(run, "--urgent", f"ключ уходит наружу, {n}")
+            self.assertIn(f"-    return sum(a) + {n - 1}", diff)              # only what is new
+            self.assertIn(f"+    return sum(a) + {n}", diff)
+            self.assertIn(f"ключ уходит наружу, {n}", (run / "log.md").read_text(encoding="utf-8"))
+        self.fix(5)
+        self.assertIn("чинили уже 2 раза", self.call("prepare", run, "fixes", "--urgent", "опять", code=1))
+        self.assertNotIn("опять", (run / "log.md").read_text(encoding="utf-8"))
+        self.fix(4)                                               # as it was seen
+        self.call("finish", run)
+
+    def test_what_somebody_has_seen_may_come_back(self):
+        run = self.last()
+        self.look(run)
+        self.fix(1)                                               # the last fix was worse than none: as the first look has seen it
+        self.assertIn("удалены", self.call("finish", run))
+        self.assertIn("удалены", self.call("finish", run))        # once more does no harm
+
+    def test_half_of_what_was_seen_is_a_new_state(self):
+        run = self.last()
+        self.put("app.py", "from helper import total\n")
+        self.put("helper.py", "def total(a):\n    return sum(a)\n")
+        self.call("prepare", run, "fixes", code=1)                # the new file has not been named yet
+        self.look(run, "--seen")
+        (self.root / "helper.py").unlink()                        # as it was at the first look, but not with this app.py
+        self.assertIn("не видел: helper.py.", self.call("finish", run, code=1))
+        self.fix(2)
+        self.assertIn("не видел: app.py, helper.py.", self.call("finish", run, code=1))        # nobody has seen the second fix
+        self.fix(1)
+        self.call("finish", run)
+
+    def test_notes_and_closed_files_need_no_last_look_and_tests_do(self):
+        run = self.last()
+        self.look(run)
+        self.put("README.md", "how it works now\n")
+        self.put("docs/plan.md", "an old mistake\n")
+        self.put(".env", "A=1\n")
+        self.put("tests/test_app.py", "import app\n")
+        self.assertIn("не видел: tests/test_app.py.", self.call("finish", run, code=1))
+        self.assertIn("удалены", self.call("finish", run, "--unseen", "чужая правка"))
+        self.assertIn("Никто не видел: tests/test_app.py. Причина: чужая правка", (run / "log.md").read_text(encoding="utf-8"))
+
+    def test_what_others_change_at_the_end_is_not_ours(self):
+        self.project(**{"other.py": "a = 1\n", "near.py": "b = 1\n"})
+        self.put("other.py", "a = 1.5\n")                         # somebody else is at work here already
+        self.put("mine.py")
+        run = self.start("--paths", "mine.py")
+        self.call("review", run)
+        self.put("near.py", "b = 2\n")                            # ours too: the fix went there
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "near.py::b")
+        self.call("review", run)
+        self.put("other.py", "a = 2\n")
+        self.call("finish", run, "--unseen", "", code=0)
+        run = self.start("--paths", "mine.py")
+        self.call("review", run)
+        self.put("near.py", "b = 3\n")
+        self.put("other.py", "a = 3\n")
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "near.py::b")
+        self.assertIn("не видел: near.py.", self.call("finish", run, code=1))
+
+    def test_an_edit_in_a_test_that_was_changed_before_is_looked_at(self):
+        self.project(**{"tests/test_app.py": "import app\n"})
+        self.put("tests/test_app.py", "import app\napp.x\n")      # by somebody before the run
+        self.put("mine.py")
+        run = self.start("--loop", "--paths", "mine.py")
+        self.call("review", run)
+        self.put("tests/test_app.py", "import app\napp.y\n")
+        self.assertIn("не видел: tests/test_app.py.", self.call("close", run, "--scenarios", "1/1"))
+        self.look(run)
+        self.call("finish", run)
+
+    def test_what_we_add_before_the_first_look_is_ours(self):
+        self.project()
+        self.put("mine.py")
+        run = self.start("--loop", "--paths", "mine.py")
+        self.put("tests/test_mine.py", "import mine\n")
+        self.call("review", run, code=1)                          # it has not been named yet
+        self.call("review", run, "--seen")
+        self.put("tests/test_mine.py", "import mine\nmine.x\n")
+        self.assertIn("не видел: tests/test_mine.py.", self.call("close", run, "--scenarios", "1/1"))
+
+    def test_a_test_added_at_the_end_is_looked_at(self):
+        self.project()
+        self.put("new.py")
+        for paths in ((), ("--paths", "new.py")):                  # nobody names the test of a fix that is still to come
+            with self.subTest(paths=paths):
+                run = self.start("--loop", *paths)
+                self.call("review", run)
+                self.put("tests/test_app.py", "import app\n")
+                self.assertIn("ПОСЛЕДНИЙ ВЗГЛЯД: существенного больше нет", self.call("close", run, "--scenarios", "1/1"))
+                self.assertIn("+import app", self.look(run))
+                self.call("finish", run)
+                (self.root / "tests/test_app.py").unlink()
+
+    def test_a_file_the_fixes_have_reached_is_ours(self):
+        self.project(**{"store.py": "a = 1\n"})
+        self.put("app.py", "x = 1\n")
+        run = self.start("--paths", "app.py")
+        self.call("review", run)
+        self.fix(1)
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total")
+        self.call("review", run)
+        self.fix(2)
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total")
+        self.look(run)
+        self.put("store.py", "a = 2\n")
+        self.assertIn("не видел: store.py.", self.call("finish", run, code=1))
+
+    def test_after_a_stop_the_last_fixes_are_looked_at(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        for n in (1, 2, 3):
+            self.call("review", run)
+            self.fix(n)
+            said = self.call("close", run, "--scenarios", "2/2", "--fixed", f"app.py::part{n}")
+        self.assertIn("СТОП", said)
+        self.assertIn("не видел: app.py", self.call("finish", run, code=1))
+        self.assertIn("+    return sum(a) + 3", self.look(run))
+        self.call("finish", run)
+
+    def test_a_run_that_is_given_up_can_be_finished(self):
+        self.project()
+        self.put("new.py")
+        self.call("finish", self.start())                         # nobody has looked yet, so nothing is promised
+        run = self.start()
+        self.call("review", run)
+        shutil.move(self.root, self.box / "gone")                 # the worktree of the task has been removed
+        (self.box / "elsewhere").mkdir()
+        self.assertIn("удалены", self.call("finish", run, cwd=self.box / "elsewhere"))
+
+    def test_a_run_of_the_former_version_gets_its_last_look(self):
+        run = self.last()
+        data = json.loads((run / "run.json").read_text(encoding="utf-8"))
+        data["rounds"][-1]["verdict"] = "ГОТОВО"
+        for name in ("open", "text"):
+            del data[name]
+        (run / "run.json").write_text(json.dumps(data), encoding="utf-8")
+        self.assertIn("не видел: app.py", self.call("finish", run, code=1))
+        self.look(run)
+        self.call("finish", run)
 
     def test_failing_scenarios_send_back_twice_and_then_stop(self):
         self.project()
@@ -1777,15 +2011,189 @@ class Rounds(Case):
                 (loop(), [], 5, 0, "ГОТОВО"), (loop(), ["a"], 5, 10, "ЕЩЁ КРУГ"), (loop(), [], 4, 0, "ЧИНИТЬ"), (loop(attempts=2), ["a"], 4, 0, "СТОП"),
                 (loop(["a"]), ["a", "a"], 5, 10, "СТОП"), (loop(["a"]), ["a", "b"], 5, 10, "ЕЩЁ КРУГ"), (loop(["a"], ["b"]), ["c"], 5, 10, "СТОП"), (loop(["a"], ["b"]), [], 5, 10, "ГОТОВО"),
                 (loop(), ["a"], 5, 101, "СТОП"), (loop(size=300), ["a"], 5, 299, "ЕЩЁ КРУГ"), (loop(size=5), ["a"], 5, 100, "ЕЩЁ КРУГ"),
-                (loop(mode="once"), ["a"], 5, 500, "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ"), (loop(["a"], mode="once"), ["a"], 5, 500, "ГОТОВО"), (loop(mode="once"), [], 5, 0, "ГОТОВО")):
+                (loop(mode="once"), ["a"], 5, 500, "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ"), (loop(["a"], mode="once"), ["a"], 5, 500, "ПОСЛЕДНИЙ ВЗГЛЯД"), (loop(mode="once"), [], 5, 0, "ГОТОВО")):
             with self.subTest(rounds=data["rounds"], fixed=fixed, passed=passed, grown=grown):
                 self.assertEqual(module.decide(data, fixed, passed, 5, grown)[0], verdict)
+
+
+class Texts(Case):
+    def build(self, run, findings=1):
+        """The builder reads: his copy and his task."""
+        self.call("prepare", run, "builder")
+        diff = self.git("diff", "HEAD~1", "HEAD", cwd=run / "copies/builder")
+        self.call("reviewed", run, "builder", "--findings", findings)
+        return diff, (run / "task-builder.md").read_text(encoding="utf-8")
+
+    def test_a_text_is_read_by_a_builder_and_not_by_codex(self):
+        self.project(**{"docs/spec.md": "old rule\n"})
+        self.put("docs/spec.md", "new rule\n")
+        run = self.start()
+        self.assertIn("Путь: текст", self.said)
+        self.assertIn("prepare RUN builder", self.call("review", run, code=1))
+        diff, task = self.build(run)
+        self.assertIn("+new rule", diff)
+        self.assertIn("начнёшь действовать по этому тексту", task)
+        self.assertIn("Посчитай сумму", task)
+        self.assertIn("личный бот, один человек", task)
+        for word in ("{request}", "{where}", "{scope}", "пропадёт запись", "Критичный", "сумма двух чисел"):
+            self.assertNotIn(word, task)
+        self.put("docs/spec.md", "better rule\n")
+        self.assertIn("ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ: их ещё никто не видел. Смотрит второй судья", self.call("close", run, "--scenarios", "1/1", "--fixed", "docs/spec.md::rule"))
+        self.assertIn("builder", self.call("review", run, code=1))
+        self.assertEqual(list(self.fake.glob("seen-*")), [])
+
+    def test_codex_reads_a_text_once_and_never_alone(self):
+        self.project()
+        self.put("docs/spec.md", "rule\n")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.assertIn("начнёшь действовать по этому тексту", self.seen()["task"])
+        self.assertIn("строитель", self.call("close", run, "--scenarios", "1/1", code=1))
+        self.build(run)
+        self.put("docs/spec.md", "better rule\n")
+        self.assertIn("ЕЩЁ КРУГ: исправления ещё никто не видел: prepare RUN builder", self.call("close", run, "--scenarios", "1/1", "--fixed", "docs/spec.md::rule"))
+        self.assertIn("один раз", self.call("review", run, code=1))
+        diff, task = self.build(run, 0)
+        self.assertIn("-rule\n+better rule", diff)
+        self.assertIn("только об ошибках, которые внесло само изменение", task)
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+        self.call("finish", run)
+
+    def test_small_edits_of_a_text_open_no_round_but_are_looked_at(self):
+        self.project()
+        self.put("docs/spec.md", "rule\n")
+        run = self.start("--loop")
+        self.build(run)
+        self.put("docs/spec.md", "rule, said better\n")
+        self.assertIn("ПОСЛЕДНИЙ ВЗГЛЯД: существенного больше нет, но этих правок никто, кроме тебя, не видел: docs/spec.md.", self.call("close", run, "--scenarios", "1/1"))
+        self.assertIn("docs/spec.md", self.call("finish", run, code=1))
+        self.call("prepare", run, "fixes")
+        self.call("reviewed", run, "fixes", "--findings", 0)
+        self.call("finish", run)
+
+    def test_a_text_that_leads_to_a_fix_in_code_goes_on_as_code(self):
+        self.project()
+        self.put("docs/spec.md", "rule\n")
+        run = self.start("--loop")
+        self.build(run)
+        self.put("app.py", "x = 1\n")
+        self.assertIn("ЧИНИТЬ", self.call("close", run, "--scenarios", "0/1", "--fixed", "app.py::x"))
+        self.assertIn("ЕЩЁ КРУГ: исправления ещё никто не видел: review", self.call("close", run, "--scenarios", "1/1"))
+        self.call("review", run)
+        self.assertIn("Проведи независимое ревью кода", self.seen()["task"])
+        self.assertIn("путь полный", self.call("status", run))
+
+    def test_every_kind_of_document_may_get_a_small_edit(self):
+        for name in ("a.md", "a.markdown", "a.rst", "a.adoc"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.project()
+                self.put(name, "rule\n")
+                run = self.start("--loop")
+                self.assertIn("Изменение: 0 строк кода", self.said)
+                self.build(run)
+                self.put(name, "rule, said better\n")
+                self.assertIn(f"не видел: {name}.", self.call("close", run, "--scenarios", "1/1"))
+
+    def test_an_edit_next_to_the_text_is_looked_at_too(self):
+        self.project(**{"docs/near.md": "old\n", "other.py": "a = 1\n", "docs/records.md": "why\n"})
+        self.put("other.py", "a = 1.5\n")                         # somebody else is at work in the same folder
+        self.put("docs/spec.md", "rule\n")
+        run = self.start("--loop", "--paths", "docs/spec.md")
+        self.build(run)
+        self.put("docs/near.md", "it says the same now\n")
+        self.put("docs/fresh.md", "a part of the spec\n")
+        self.put("docs/records.md", "another why\n")
+        self.assertIn("не видел: docs/fresh.md, docs/near.md.", self.call("close", run, "--scenarios", "1/1"))
+        self.put("other.py", "a = 2\n")
+        self.assertIn("не видел: docs/fresh.md, docs/near.md.", self.call("finish", run, code=1))
+
+    def test_what_no_reviewer_is_shown_needs_no_look(self):       # it could not be shown, so the run would never end
+        self.project(more="\n## Записи\n\n- Решение. why\n")
+        self.put("docs/spec.md", "rule\n")
+        run = self.start("--loop")
+        self.build(run)
+        agents = (self.root / "AGENTS.md").read_text(encoding="utf-8")
+        self.put("AGENTS.md", agents.replace("why", "another why"))
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+        self.put("AGENTS.md", agents.replace("why", "one more why"))
+        self.call("finish", run)
+
+    def test_an_edit_in_a_document_that_was_changed_before_is_looked_at(self):
+        self.project(**{"docs/near.md": "old\n"})
+        self.put("docs/near.md", "changed by somebody before the run\n")
+        self.put("docs/spec.md", "rule\n")
+        run = self.start("--loop", "--paths", "docs/spec.md")
+        self.build(run)
+        self.put("docs/near.md", "it says the same now\n")
+        self.assertIn("не видел: docs/near.md.", self.call("close", run, "--scenarios", "1/1"))
+
+    def test_an_old_mistake_may_be_written_down_at_the_end(self):
+        self.project(**{"TODO.md": "tasks\n", "docs/near.md": "old\n"})
+        self.put("docs/spec.md", "rule\n")
+        run = self.start("--loop")
+        self.build(run)
+        self.put("docs/near.md", "it says the same now\n")
+        self.assertIn("не видел: docs/near.md.", self.call("close", run, "--scenarios", "1/1"))
+        self.call("prepare", run, "fixes")
+        self.call("reviewed", run, "fixes", "--findings", 0)
+        self.put("TODO.md", "tasks\nan old mistake\n")
+        for name in ("docs/spec.md", "docs/near.md"):             # what has been checked stays as it was seen
+            was = (self.root / name).read_text(encoding="utf-8")
+            self.put(name, was + "an old mistake\n")
+            self.assertIn(f"не видел: {name}.", self.call("finish", run, code=1))
+            self.put(name, was)
+        self.call("finish", run)
+
+    def test_a_builder_is_no_review_of_code(self):
+        self.project(critical="да")
+        self.put("app.py", "x = 1\n")
+        self.put("stages/one.md", "do it\n")
+        run = self.start("--loop")
+        self.build(run)
+        self.assertIn("ещё не было ревью", self.call("close", run, "--scenarios", "1/1", code=1))
+        self.call("review", run)
+        self.assertIn("свежий Opus", self.call("close", run, "--scenarios", "1/1", code=1))
+        self.call("prepare", run, "opus")
+        self.call("reviewed", run, "opus", "--findings", 0)
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+
+    def test_a_builder_may_read_the_texts_of_a_change_in_code(self):
+        self.project(**{"README.md": "how\n"})
+        self.put("app.py", "x = 1\n")
+        self.put("stages/one.md", "do it\n")
+        run = self.start()
+        self.assertNotIn("Путь: текст", self.said)
+        self.call("review", run)
+        self.put("README.md", "how, in other words\n")
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+        run = self.start()
+        self.call("review", run)
+        self.assertIn("Проведи независимое ревью кода", self.seen()["task"])
+        self.assertIn("начнёшь действовать по этому тексту", self.build(run)[1])
+        self.put("stages/one.md", "do it twice\n")                # the texts are checked in this run, so an edit of them is shown as well
+        self.assertIn("не видел: stages/one.md.", self.call("close", run, "--scenarios", "1/1"))
+
+    def test_only_documents_are_a_text(self):
+        self.project(**{"gone.md": "old\n", "gone.py": "x = 1\n"})
+        for names, text in ((("a.md", "b.rst"), True), (("a.md", "b.py"), False), (("requirements.txt",), False), (("a.md", "package.json"), False)):
+            with self.subTest(names=names):
+                self.git("clean", "-qfd")
+                for name in names:
+                    self.put(name, "new\n")
+                self.start()
+                (self.assertIn if text else self.assertNotIn)("Путь: текст", self.said)
+        self.git("clean", "-qfd")
+        for name, text in (("gone.md", True), ("gone.py", False)):
+            (self.root / name).unlink()
+            self.start()
+            (self.assertIn if text else self.assertNotIn)("Путь: текст", self.said)
 
 
 class Path_(Case):
     def test_short_and_full(self):
         self.project(**{"notes.md": "old\n"})
-        for text, name, short in (("x = 1\n", "a.py", True), ("DELETE FROM users\n", "a.py", False), ("author = 1\n", "a.py", True), ("about the token and the password\n", "notes.md", True),
+        for text, name, short in (("x = 1\n", "a.py", True), ("DELETE FROM users\n", "a.py", False), ("author = 1\n", "a.py", True), ("about the token and the password\n", "notes.md", None),
                                   ("if user.is_authorized: pass\n", "a.py", False), ("raise Unauthorized()\n", "a.py", False), ("authors = author.authority\n", "a.py", True), ("run('UPDATE users\n  SET admin = 1')\n", "a.py", False), ("  SET credits = credits - 2\n", "a.py", False), ("names = set()\n", "a.py", True),
                                   ("os.remove(path)\n", "a.py", False), ("User.objects.all().delete()\n", "a.py", False), ("x = 1\n", "auth.py", False), ("".join(f"v{i} = 1\n" for i in range(101)), "a.py", False), ("".join(f"v{i} = 1\n" for i in range(101)), "tests/test_a.py", True)):
             with self.subTest(name=name, text=text[:20]):
@@ -1793,7 +2201,7 @@ class Path_(Case):
                 self.git("clean", "-qfd")
                 self.put(name, text)
                 self.start()
-                self.assertIn("Путь: короткий" if short else "Путь: полный", self.said)
+                self.assertIn({True: "Путь: короткий", False: "Путь: полный", None: "Путь: текст"}[short], self.said)
 
     def test_deleted_code_counts_as_well(self):
         self.project(**{"big.py": "".join(f"v{i} = {i}\n" for i in range(150))})
@@ -1829,6 +2237,26 @@ class Limits(Case):
         self.call("review", run, code=5)
         self.call("limits", "--wait", code=5)                     # never sleeps for days
         self.assertEqual(list(self.fake.glob("seen-*")), [])
+
+    def test_claude_takes_the_place_of_codex(self):               # nobody waits for hours: the same copy and the same task, and the run goes on to its end
+        run = self.ready()
+        self.plan(five=100, week=94, resets=1)
+        said = self.call("review", run, code=4)
+        for part in ("Лимит кончился", "Недельного осталось меньше 10 %", "Бесплатных сбросов: 1"):          # all that the user has to choose from
+            self.assertIn(part, said)
+        self.call("prepare", run, "claude")
+        self.assertIn("Проведи независимое ревью кода", (run / "task-claude.md").read_text(encoding="utf-8"))
+        self.call("reviewed", run, "claude", "--findings", 1)
+        self.put("app.py", "def total(a):\n    return sum(a) or 0\n")
+        self.assertIn("смотрит Codex: review", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total"))
+        self.call("review", run, code=4)                          # every round begins with Codex: it may be back
+        self.call("prepare", run, "claude")
+        self.assertIn("+    return sum(a) or 0", self.git("diff", "HEAD~1", "HEAD", cwd=run / "copies/claude"))
+        self.call("reviewed", run, "claude", "--findings", 0)
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+        self.call("finish", run)
+        self.assertEqual(list(self.fake.glob("seen-*")), [])
+        self.assertIn("круг 2, проверял claude: находок 0", (run / "log.md").read_text(encoding="utf-8"))
 
     def test_waiting_ends_after_the_reset(self):
         self.plan(five=100, reset=time.time() + 1)
@@ -1903,6 +2331,18 @@ class Limits(Case):
 
 
 class Memory(Case):
+    def test_the_last_look_is_no_round_for_what_was_dropped(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.call("reject", run, "--place", "app.py::total", "--what", "what", "--why", "why")
+        self.put("tests/test_app.py", "import app\n")
+        self.assertIn("ПОСЛЕДНИЙ ВЗГЛЯД", self.call("close", run, "--scenarios", "1/1"))
+        self.call("prepare", run, "fixes")
+        self.call("reviewed", run, "fixes", "--findings", 0)
+        self.assertEqual([item["left"] for item in json.loads((run.parents[1] / "rejected.json").read_text(encoding="utf-8"))], [3])
+
     def test_a_dropped_finding_is_remembered_for_three_rounds(self):
         self.project()
         self.put("new.py")

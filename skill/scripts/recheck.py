@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Helper of the recheck skill: snapshots, the closed copy for the reviewer, the Codex run, limits, the decision of the loop.
 
-  recheck.py start [--loop] [--base REF] [--paths P...] [--files F...] [--hide GLOB...]
+  recheck.py start [--loop] [--base REF] [--paths P...] [--files F...] [--open F...] [--hide GLOB...]     --open: a record of decisions or a plan that is checked itself
   recheck.py review RUN [--hide GLOB...] [--seen]     copy the project, run Codex on it, print the findings
-  recheck.py prepare RUN NAME [--hide GLOB...] [--seen]     only the copy and the task text, for a reviewer or a judge that is not Codex
+  recheck.py prepare RUN NAME [--hide GLOB...] [--seen] [--urgent WHAT]     only the copy and the task text, for a reviewer or a judge that is not Codex; after the last look only for a leak or lost data
   recheck.py reviewed RUN NAME --findings N           that reviewer has finished: count it as a review of this round
   recheck.py snap RUN [FILE...]    remember the code before a fix; without git name the files that are about to change
   recheck.py undo RUN FILE...      put these files back as they were at the last snap; what lay there before stays in RUN/undone
@@ -13,7 +13,7 @@
   recheck.py close RUN --scenarios PASSED/TOTAL [--fixed FILE::FUNCTION ...]   end of a round: what next
   recheck.py status RUN            where the run stands (read it again after the conversation was compacted)
   recheck.py limits [--wait]       what is left of the Codex limits; --wait sleeps until the five-hour window resets
-  recheck.py finish RUN            delete the copies and the trial files, keep the log
+  recheck.py finish RUN [--unseen WHY]       delete the copies and the trial files, keep the log; refuses while there is code that only its author has seen
 
 The project itself is only read, except for "undo". Everything is kept in ~/.local/state/recheck, outside the project.
 Exit codes: 0 fine, 1 mistake in the call, 3 the review did not happen, 4 the five-hour limit is used up, 5 the weekly one.
@@ -68,10 +68,14 @@ ROUNDS = 3               # the loop stops after this many rounds,
 SAME_PLACE = 3           # at this fix of one and the same place,
 GROWTH_FROM = 100        # or when the fixes are longer than the task; below this many lines they are not compared
 SMALL = 100              # lines of code: up to here a change goes the short way, if nothing delicate is touched
-ATTEMPTS = 2             # how many times a round may be sent back because a scenario fails
+ATTEMPTS = 2             # how many times a round may be sent back because a scenario fails, and the last look repeated because of a leak or lost data
 REJECT_ROUNDS = 3        # for how many rounds a dropped finding is remembered
 WEEK_LOW = 90            # per cent of the week used: time to warn
 MINUTES = 90             # a review that takes longer is broken
+BUILDER = "builder"      # who reads a text as somebody who acts by it; the name decides which task is given
+LAST = "ПОСЛЕДНИЙ ВЗГЛЯД"       # the rounds are over, but nobody has seen the last fixes yet
+SHOW = "Покажи их второму судье (stages/4-finish.md, «Последний взгляд»). То, что он найдёт, не чини, а назови в отчёте"
+OVER = ("ГОТОВО", "СТОП", LAST)
 COPY_LIMIT_MB = 2000     # more dependencies than this are not copied
 BIG = 1_000_000          # bytes: a file outside git that is larger is a dump, not code
 
@@ -111,7 +115,8 @@ PACKAGES = re.compile(r"(?:.*/)?site-packages/(?P<python>[^/]+)|(?:.*/)?node_mod
 # What git ignores is private, but not this: it is built from code that can be seen, and without it a package does not start.
 BUILT = re.compile(r"(^|/)(dist([-_.][^/]*)?|build|generated)/.*\.([cm]?js|css|py)$|(^|/)_*version_*\.\w+$|_pb2(_grpc)?\.pyi?$|\.(so|pyd|dll|dylib|mo|map|d\.ts)$", re.I)
 OUTPUT, COMPILED = re.compile(r"(^|/)(dist([-_.][^/]*)?|build|generated)(/|$)", re.I), re.compile(r"(^|/)(lib|out|es|esm|cjs|umd|types)$", re.I)       # and all that lies in such a folder when git ignores it as a whole; the second kind only in packages of npm
-PAPERS = re.compile(r"(^|/)(tests?|__tests__|spec|fixtures?|e2e)(/|$)|(\.|_|-)(test|spec)\.\w+$|(^|/)test_[^/]+$|\.(md|snap|svg)$")
+TEXTS = re.compile(r"\.(md|markdown|rst|adoc)$")                # when nothing else has changed, the text is read by somebody who acts by it. Not "txt": requirements.txt is no text
+PAPERS = re.compile(r"(^|/)(tests?|__tests__|spec|fixtures?|e2e)(/|$)|(\.|_|-)(test|spec)\.\w+$|(^|/)test_[^/]+$|\.(snap|svg)$|" + TEXTS.pattern)
 NOT_CODE = re.compile(PAPERS.pattern + r"|\.(txt|lock|json|csv)$|(^|/)pnpm-lock\.yaml$")      # not counted as lines, but a change in package.json is a change
 # Money, data, access: a change that touches these never takes the short way.
 DELICATE = re.compile(r"migrat|drop\s+(table|column|index)|delete\s+from|truncate|unlink|rmtree|rm\s+-|passw|token|secret|auth(?!or(?!i[sz]))|permission|update\s+\S+\s+set\b|\bset\s+\S+\s*=|\.delete\(|os\.remove|payment|balance|price|amount|refund|invoice"
@@ -488,7 +493,7 @@ class Shadow:
         """Of these files the ones a reviewer may see. What is encrypted in git lies open on the disk: once closed, it is closed to the end of the run."""
         coded = {*self.run.data["coded"], *(n for n, rule in self.filters(names).items() if re.search("crypt|sops|secret|vault|openssl|gpg", rule))}
         self.run.data["coded"] = sorted(coded)
-        return [n for n in names if n not in coded and not hidden(n, self.run.data["hide"])]
+        return [n for n in names if n not in coded and not hidden(n, self.run.data["hide"], self.run.data["open"])]
 
     def files(self, tree):
         return list(self.rows(tree))
@@ -638,8 +643,8 @@ def secret(name):
     return not SECRET_OK.fullmatch(name.rsplit("/", 1)[-1]) and bool(SECRET.fullmatch(bare.rsplit("/", 1)[-1]) or SECRET_PLACE.search(name) or SECRET_PLACE.search(bare))
 
 
-def hidden(name, extra=()):
-    return secret(name) or any(covers(p, name, exact=True) for p in REASONS) or any(covers(p, name) for p in extra)
+def hidden(name, extra=(), named=()):
+    return secret(name) or name not in named and any(covers(p, name, exact=True) for p in REASONS) or any(covers(p, name) for p in extra)
 
 
 def covers(pattern, name, exact=False):
@@ -662,7 +667,7 @@ def plain(pattern):
 
 def empty():
     """What a run begins with. One that a former version has begun may lack some of it, and an update must not break it: it acts at once in all sessions."""
-    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": ""}
+    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": "", "open": [], "others": [], "text": False}
 
 
 @contextlib.contextmanager
@@ -748,7 +753,8 @@ def start(given):
     head = top and out("git", "rev-parse", "-q", "--verify", "HEAD", cwd=root, check=False).strip()
     base = head and not given.files and boundary(root, given.base)
     were = out("git", "ls-tree", "-r", "--name-only", "-z", base, cwd=root).split("\0") if base else []       # the task may have deleted some of them
-    files, paths = ([inside(root, n, were) for n in names or []] for names in (given.files, given.paths))
+    files, paths, opened = ([inside(root, n, were) for n in names or []] for names in (given.files, given.paths, given.open))
+    (files if files or not head else paths).extend(n for n in opened if n not in files + paths)       # what is opened is what is checked
     wrong = [n for n in files + paths if n.startswith("..") or not there(root, n, were)]
     if wrong:
         fail(f"Нет в проекте: {', '.join(wrong)}")
@@ -775,38 +781,47 @@ def start(given):
     (path / "tmp").mkdir()
     hide = [p for p in map(plain, [*about(known, "Закрыть от проверяющего").split(","), *given.hide]) if p]
     write(path / "run.json", {**empty(), "root": str(root), "mode": "loop" if given.loop else "once", "critical": critical, "where": where, "hide": hide,
-                              "git": bool(top), "scope": ["."] if top else [":(literal)" + n for n in files], "paths": paths})
+                              "git": bool(top), "scope": ["."] if top else [":(literal)" + n for n in files], "paths": paths, "open": opened})
     run = Run(path)
     run.shadow.create()
-    now = run.shadow.take()
+    now, others = run.shadow.take(), []
     everything = set(run.shadow.files(now))
     seen = set(run.shadow.visible(sorted(everything)))
     if base:
         before = run.shadow.call("rev-parse", base + "^{tree}")
         changed = run.shadow.names(before, now)
         if paths:                                                 # somebody else's edits in the same folder are not ours to check
-            before = run.shadow.mix(before, now, [n for n in changed if not within(n, paths)])
-            changed = [n for n in changed if within(n, paths)]
+            others = [n for n in changed if not within(n, paths)]
+            before, changed = run.shadow.mix(before, now, others), [n for n in changed if within(n, paths)]
     else:
         changed = sorted(n for n in everything if within(n, files))
         before = run.shadow.mix(now, None, changed)
     keyed = sorted(run.shadow.keyed(before, now))
     shut, changed = [n for n in changed if n in everything and n not in seen], run.shadow.visible(changed)
+    beside = [n for n in changed if n not in opened and not TEXTS.search(n)]
+    if opened and beside and top:                                 # without git a reviewer sees only what is named, so a program that the text speaks of has to stand next to it
+        shutil.rmtree(path)
+        fail(f"Рядом с кодом ({brief(beside)}) запись решений не открывается: для его проверяющего это доводы автора. Проверь её отдельным запуском: --open ФАЙЛ")
+    if wrong := [n for n in opened if n not in changed]:
+        shutil.rmtree(path)
+        fail(f"Открыть нельзя: {brief(wrong)}. Открывается файл, названный по имени, а не папка, секрет или то, что закрыл пользователь. Новых правок в файле нет — назови его и в --files: --files ФАЙЛ --open ФАЙЛ")
     if not changed:
         shutil.rmtree(path)
-        fail("Проверять нечего: изменений нет или все они закрыты от проверяющего. Если задача уже в основной ветке, укажи коммит до неё: --base КОММИТ")
+        fail("Проверять нечего: изменений нет или все они закрыты от проверяющего. Если задача уже в основной ветке, укажи коммит до неё: --base КОММИТ. Проверить надо саму запись решений или план — открой по имени: --open ФАЙЛ")
     code = run.shadow.mix(before, now, [n for n in changed if not NOT_CODE.search(n)])           # not by their names: a command may not be as long as it likes
     text = "\n".join(line[1:] for line in run.shadow.diff("-U0", before, code).splitlines() if line[:1] in "+-")
     delicate = sorted({" ".join(m[0].lower().split()) for m in DELICATE.finditer(text)})
-    size = run.shadow.lines(before, now, both=True)
+    size, prose = run.shadow.lines(before, now, both=True), all(TEXTS.search(n) for n in changed)
     reasons = ["критичный проект"] * critical + [f"больше {SMALL} строк"] * (size > SMALL) + ["задето: " + ", ".join(delicate[:6])] * bool(delicate)
     coded = run.data["coded"]
     with run.change() as data:
-        data.update(before=before, first=now, snap=now, exact=run.shadow.exact(now), size=size, short=not reasons, shown=now, keyed=keyed, coded=coded)
-    run.log(f"начало: {'цикл' if given.loop else 'один раз'}, {size} строк кода, файлов {len(changed)}, путь {'полный' if reasons else 'короткий'}")
+        data.update(before=before, first=now, snap=now, exact=run.shadow.exact(now), size=size, short=not reasons and not prose, text=prose, others=others, shown=now, keyed=keyed, coded=coded)
+    run.log(f"начало: {'цикл' if given.loop else 'один раз'}, {size} строк кода, файлов {len(changed)}, путь {route(run.data)}")
 
     print(f"Запуск: {run.name}\nИзменение: {size} строк кода. Файлы: {brief(changed)}")
-    print(f"Путь: полный ({'; '.join(reasons)})" if reasons else "Путь: короткий")
+    print(f"Путь: {route(run.data)}" + f" ({'; '.join(reasons)})" * bool(reasons) + ". В изменении только документы, прочитай ещё stages/text.md" * prose)
+    if opened:
+        print(f"Записи решений закрыты, кроме тех, что открыты по имени: {brief(opened)}")
     if shut:
         print(f"Есть в изменении, но закрыто от проверяющего: {brief(shut)}")
     outside = [n for n in run.shadow.loose if n in seen]
@@ -833,6 +848,10 @@ def start(given):
     print(f"Профиль проекта:\n{known}\n\nДо ревью запиши:\n  {run.name}/request.md    что просил пользователь, его словами\n  {run.name}/scenarios.md  что должно работать\nПробные файлы держи в {run.name}/tmp: finish удалит их сам.")
 
 
+def route(data):
+    return "текст" if data["text"] else "короткий" if data["short"] else "полный"
+
+
 def sweep(path):
     for part in ("copies", "shadow.git", "tmp"):
         remove(path / part)
@@ -853,10 +872,15 @@ def unseen(run, tree, seen=False):
                     + [f"Появились ключи или пароли внутри файлов: {listed(inside, run.path / 'keys.txt')}. Их заменят нули, но пароль попроще скрипт мог не узнать."] * bool(inside)), keyed
 
 
-def prepare(run, name, seen=False):
+def prepare(run, name, seen=False, urgent=""):
     """A folder with the code before and after as two commits. No history, no secrets, no reasons of the author."""
     if not re.fullmatch(r"[\w-]+", name):
         fail("В имени копии могут быть только буквы, цифры, «-» и «_».")
+    looks = [r["tree"] for r in run.data["reviews"] if r["round"] == run.round] if over(run) else []
+    if looks and not urgent:
+        fail("Последний взгляд уже был: код после него не меняют, а находки идут в отчёт. Сразу чинят только утечку и потерю данных, и это исправление показывают ещё раз: --urgent ЧТО")
+    if len(looks) > ATTEMPTS:
+        fail(f"После последнего взгляда чинили уже {ATTEMPTS} раза. Верни код, каким его смотрели, и назови поломку в отчёте.")
     for wanted in ("request.md", "scenarios.md"):
         if not (run.path / wanted).exists() or not (run.path / wanted).read_text(encoding="utf-8").strip():
             fail(f"Нет файла {run.name}/{wanted}: запиши его до ревью.")
@@ -871,13 +895,13 @@ def prepare(run, name, seen=False):
     for path in (path for folder in needed for mask in ("*", "bin/*activate*", "Scripts/*activate*") for path in (Path(data["root"]) / folder).glob(mask) if path.is_file() and not private(path)):
         run.shadow.keys.learn(path.read_text(encoding="utf-8", errors="surrogateescape"))      # settings of an environment: pip.conf may hold the password of a private index, bin/activate somebody's variables
     with run.change() as data:
-        last = [r["tree"] for r in data["reviews"] if r["round"] == run.round - 1]
+        last = looks[-1:] or [r["tree"] for r in data["reviews"] if r["round"] == run.round - 1]
         before = last[0] if last else data["before"]              # from the second round on only the fixes are looked at
         if not last and data["paths"]:                            # what somebody else has changed since the start is not ours either
             before = run.shadow.mix(before, now, [n for n in run.shadow.names(before, now) if not within(n, data["paths"])])
         states = dict(zip(("before", "after"), run.shadow.open(before, now)))
         if states["before"] == states["after"]:
-            fail("Нет ни одного изменения, которое проверяющему можно видеть: смотреть нечего." + (" Закрой круг: close." if last else ""))
+            fail("Нет ни одного изменения, которое проверяющему можно видеть: смотреть нечего." + (" Закрой круг: close." if last and not over(run) else ""))
         data["prepared"][name] = now
         place = run.path / "copies" / name
         remove(place)
@@ -907,13 +931,15 @@ def prepare(run, name, seen=False):
         closed += f", скрыты ключи внутри: {listed(sorted(keyed), run.path / 'keys.txt')}"
     for folder in ("tmp", "home"):
         (place / ".reviewer" / folder).mkdir(parents=True, exist_ok=True)
-    text = (SKILL / "prompts/review.md").read_text(encoding="utf-8").replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", request)
+    text = (SKILL / f"prompts/{'text' if data['text'] or name == BUILDER else 'review'}.md").read_text(encoding="utf-8").replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", request)
     if megabytes > COPY_LIMIT_MB:
         text += f"\nЗависимости не скопированы ({megabytes} МБ), поэтому часть тестов может не запуститься: это не ошибка проекта.\n"
     if WINDOWS:
         text += "\nПрограммы из `.venv\\Scripts` может не быть, тогда вызывай её модуль: `python -m pytest`." + " Команды bash и другие программы из Git здесь не запускаются, только сам git: тест, которому они нужны, не пройдёт. Это не ошибка проекта." * (name == "codex") + "\n"
     text = run.shadow.keys.cover(text)
     (run.path / f"task-{name}.md").write_text(text, encoding="utf-8")
+    if looks:
+        run.log(f"после последнего взгляда исправлено срочное: {urgent}")
     return place, text, now, closed
 
 
@@ -1146,9 +1172,9 @@ def explain(left):
     text = "Codex: " + "; ".join(parts) + "."
     if code:
         text += " Лимит кончился."
-    elif (left["week"].get("usedPercent") or 0) >= WEEK_LOW:
+    if code != 5 and (left["week"].get("usedPercent") or 0) >= WEEK_LOW:
         text += f" Недельного осталось меньше {100 - WEEK_LOW} %: предупреди пользователя."
-    if left["resets"] and (code == 5 or "меньше" in text):
+    if left["resets"] and (code or "меньше" in text):
         text += f" Бесплатных сбросов: {left['resets']}."
     return text, code
 
@@ -1317,6 +1343,8 @@ def codex(run, place, text):
 
 def review(run, seen):
     still_open(run)
+    if run.data["text"] and (run.data["mode"] != "loop" or run.round > 1):
+        fail(f"Это текст, его читает строитель: prepare RUN {BUILDER} (stages/text.md). Codex смотрит тексты один раз, в первом круге цикла.")
     text, code = explain(limits())
     print(text, flush=True)
     if code:
@@ -1341,8 +1369,12 @@ def review(run, seen):
     remind(run)
 
 
+def over(run):
+    return bool(run.data["rounds"]) and run.data["rounds"][-1]["verdict"] in OVER
+
+
 def still_open(run):
-    if run.data["rounds"] and run.data["rounds"][-1]["verdict"] in ("ГОТОВО", "СТОП"):
+    if over(run):
         fail("Круги закончены. Новый запуск только по просьбе пользователя: start")
 
 
@@ -1359,12 +1391,12 @@ def show(result):
 
 def record(run, tree, who, findings):
     with run.change() as data:
-        if all(r["round"] != run.round for r in data["reviews"]):  # a new round makes everything dropped before it one round older
+        if not over(run) and all(r["round"] != run.round for r in data["reviews"]):         # a new round makes everything dropped before it one round older
             items = [{**i, "left": i["left"] - 1} for i in read(run.project / "rejected.json")]
             write(run.project / "rejected.json", [i for i in items if i["left"] >= 0])
             data["tried"], data["attempts"] = empty()["tried"], 0
         data["reviews"].append({"round": run.round, "tree": tree, "by": who, "findings": findings})
-    run.log(f"круг {run.round}, проверял {who}: находок {findings}")
+    run.log(f"{'последний взгляд' if over(run) else f'круг {run.round}'}, проверял {who}: находок {findings}")
 
 
 def remind(run):
@@ -1384,7 +1416,7 @@ def remember(run, name, item):
             write(run.project / name, [*items, item])
 
 
-def decide(data, fixed, passed, total, grown, seen=True):
+def decide(data, fixed, passed, total, grown, seen=True, fresh=()):
     """What next, from the numbers alone: this is a rule, not an opinion."""
     number, loop = len(data["rounds"]) + 1, data["mode"] == "loop"
     places = [p for r in data["rounds"] for p in r["fixed"]] + fixed
@@ -1393,6 +1425,8 @@ def decide(data, fixed, passed, total, grown, seen=True):
         return "ЧИНИТЬ", f"не проходят сценарии: {total - passed} из {total}. Это такая же находка: найди причину (этап 2), исправь (этап 3) и закрой круг снова"
     if passed < total:
         return "СТОП", f"сценарии не проходят и после {ATTEMPTS} попыток: {total - passed} из {total}"
+    if not fixed and fresh:                                       # small edits of a text, or tests: no reason for another round, but somebody has to see them
+        return LAST, f"существенного больше нет, но этих правок никто, кроме тебя, не видел: {brief(fresh)}. {SHOW}"
     if not fixed:
         return "ГОТОВО", "все сценарии проходят, чинить больше нечего. Код больше не меняй"
     if loop and often:
@@ -1404,10 +1438,31 @@ def decide(data, fixed, passed, total, grown, seen=True):
     if not seen:
         return "ГОТОВО", "все сценарии проходят, но исправления лежат только в файлах, закрытых от проверяющего. Их никто не смотрел, скажи об этом в отчёте. Код больше не меняй"
     if loop:
-        return "ЕЩЁ КРУГ", "исправления ещё никто не видел: review"
+        return "ЕЩЁ КРУГ", "исправления ещё никто не видел: " + (f"prepare RUN {BUILDER}" if data.get("text") else "review")
     if number == 1:
-        return "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ", "их ещё никто не видел. " + ("Путь короткий, смотрит Codex: review" if data["short"] else "Путь полный, смотрит второй судья: prepare, потом reviewed")
-    return "ГОТОВО", "это одноразовая форма. Последние правки никто не смотрел, скажи об этом в отчёте. Код больше не меняй"
+        return "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ", "их ещё никто не видел. " + ("Путь короткий, смотрит Codex: review" if data["short"] else "Смотрит второй судья: prepare, потом reviewed")
+    return LAST, f"кругов больше нет, а последних исправлений ещё никто не видел. {SHOW}"
+
+
+def ours(data, name, fixed=()):
+    """What had been changed outside of --paths before the run began belongs to somebody else, unless a fix has gone there."""
+    return name not in data["others"] or name in {place.split("::")[0] for place in (*fixed, *(p for r in data["rounds"] for p in r["fixed"]))}
+
+
+def unlooked(run, now, end=False):
+    """What a reviewer would see in this state and only its author has seen. Documents count where a builder reads them, and at the end only those that were checked: an old mistake may be written down in the others."""
+    data = run.data
+    if not data["reviews"]:
+        return []
+    trees = [data["before"], *(r["tree"] for r in data["reviews"]), data["tried"]["tree"] or data["reviews"][-1]["tree"], now]         # the last but one is what the last round was closed with
+    opened = dict(zip(dict.fromkeys(trees), run.shadow.open(*dict.fromkeys(trees))))
+    *seen, closed, state = (run.shadow.rows(opened[tree]) for tree in trees)
+    prose = data["text"] or any(r["by"] == BUILDER for r in data["reviews"])
+    checked = lambda n: any(rows.get(n) != seen[0].get(n) for rows in (*seen[1:], closed))
+    late = lambda n: checked(n) or not end
+    counts = lambda n: prose and late(n) if TEXTS.search(n) else ours(data, n) or PAPERS.search(n) and late(n)          # documents and tests are not named in --fixed, so nobody can tell whose edit it was
+    fresh = lambda rows: [n for n in sorted({**rows, **state}) if rows.get(n) != state.get(n) and counts(n)]
+    return fresh(seen[-1]) if all(map(fresh, seen)) else []       # half of one state and half of another is a new one
 
 
 def close(run, given):
@@ -1423,11 +1478,11 @@ def close(run, given):
             data["rounds"].pop()
             if not looked():
                 fail("В этом круге ещё не было ревью.")
-        number, mine = run.round, reviews()
+        number, mine = run.round, [r for r in reviews() if data["text"] or r["by"] != BUILDER]
         if not mine:
-            fail("В этом круге ещё не было ревью.")
-        if data["critical"] and data["mode"] == "loop" and number == 1 and all(r["by"].startswith(MODEL) for r in mine):
-            fail("Проект критичный: в первом круге кроме Codex смотрит и свежий Opus. Сначала prepare и reviewed.")
+            fail("В этом круге ещё не было ревью." + " Строитель читал только текст, код посмотреть тоже надо." * bool(reviews()))
+        if (data["critical"] or data["text"]) and data["mode"] == "loop" and number == 1 and all(r["by"].startswith(MODEL) for r in mine):
+            fail(f"{'Это текст: в первом круге кроме Codex его читает строитель' if data['text'] else 'Проект критичный: в первом круге кроме Codex смотрит и свежий Opus'}. Сначала prepare и reviewed.")
         were = run.shadow.files(mine[0]["tree"])
         given.fixed = ["::".join([inside(root, place.split("::")[0], were), *place.split("::")[1:]]) for place in given.fixed]
         if not data["git"]:                                       # not named before the fix: from now on it is seen
@@ -1439,14 +1494,16 @@ def close(run, given):
         fixed, touched = before + named, [n for n in run.shadow.names(since, now) if n in differs and not PAPERS.search(n)]
         if touched and not named:
             fail(f"Код изменился ({brief(touched)}), а {'в --fixed этого нет' if given.fixed else '--fixed пуст'}. Назови исправленные места или верни код как был.")
-        verdict, why = decide(data, fixed, int(found[1]), int(found[2]), grown, not looked())
+        text = data["text"] and all(TEXTS.search(n) or not ours(data, n, fixed) for n in run.shadow.visible(sorted(differs)))          # a text has led to a fix in the code: from the next look on it is code
+        verdict, why = decide({**data, "text": text}, fixed, int(found[1]), int(found[2]), grown, not looked(), unlooked(run, now))
         data["tried"] = {"fixed": fixed, "tree": now}
         if verdict == "ЧИНИТЬ":
             data["attempts"] += 1
         else:
             data["rounds"].append({"fixed": fixed, "scenarios": given.scenarios, "verdict": verdict})
+            data["text"] = text
             data["prepared"] = {}                                 # a copy of this round is no review of the next one
-        fresh, keyed = unseen(run, now) if verdict in ("ЕЩЁ КРУГ", "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ") else ("", [])
+        fresh, keyed = unseen(run, now) if verdict not in ("ЧИНИТЬ", "ГОТОВО") else ("", [])
         data.update({"shown": now, "keyed": keyed} if fresh else {})      # told below, before the next review
     run.log(f"круг {number}: сценарии {given.scenarios}, исправлено: {', '.join(given.fixed) or 'ничего'}. {verdict}: {why}")
     print(f"{verdict}: {why}.\nИсправления добавили {grown} строк кода, вся задача {data['size']}.")
@@ -1504,10 +1561,21 @@ def undo(run, names):
     print(f"{said[0].upper()}{said[1:]}. То, что лежало на их месте: {aside.as_posix()}")
 
 
+def finish(run, why):
+    fresh = unlooked(run, run.shadow.take(), end=True) if run.shadow.git.exists() and Path(run.data["root"]).is_dir() else []
+    if fresh and not why:
+        fail(f"Запуск не закончен: этого никто, кроме тебя, не видел: {brief(fresh)}. Верни код, каким его смотрели, или покажи второму судье (stages/4-finish.md, «Последний взгляд»). "
+             "Правка чужая или закончить велел пользователь — назови причину: finish --unseen ПОЧЕМУ, и скажи об этом в отчёте.")
+    sweep(run.path)
+    run.log("запуск закончен" + (f". Никто не видел: {brief(fresh)}. Причина: {why}" if fresh else ""))
+    print(f"Копии и пробные файлы удалены. Журнал: {run.name}/log.md" + (f"\nФайлы, убранные откатом, остались: {run.name}/undone" if (run.path / "undone").exists() else ""))
+
+
 def status(run):
     data = run.data
-    print(f"{'Цикл' if data['mode'] == 'loop' else 'Один раз'}, путь {'короткий' if data['short'] else 'полный'}{', проект критичный' if data['critical'] else ''}. Проект: {data['root']}")
-    print(f"Открыт круг {run.round}, ревью в нём: {sum(r['round'] == run.round for r in data['reviews'])}.\n\n{(run.path / 'log.md').read_text(encoding='utf-8')}")
+    print(f"{'Цикл' if data['mode'] == 'loop' else 'Один раз'}, путь {route(data)}{', проект критичный' if data['critical'] else ''}. Проект: {data['root']}")
+    looks = sum(r["round"] == run.round for r in data["reviews"])
+    print((f"Круги закончены: {data['rounds'][-1]['verdict']}. Взглядов после этого: {looks}." if over(run) else f"Открыт круг {run.round}, ревью в нём: {looks}.") + f"\n\n{(run.path / 'log.md').read_text(encoding='utf-8')}")
     for name in ("request.md", "scenarios.md"):
         if (run.path / name).exists():
             print(f"--- {name}\n{(run.path / name).read_text(encoding='utf-8').strip()}\n")
@@ -1521,6 +1589,7 @@ def main():
     p.add_argument("--base")
     p.add_argument("--paths", nargs="+", action="extend")
     p.add_argument("--files", nargs="+", action="extend")
+    p.add_argument("--open", nargs="+", action="extend")
     p.add_argument("--hide", nargs="+", action="extend", default=[])
     p = {name: commands.add_parser(name) for name in ("review", "prepare", "reviewed", "snap", "undo", "reject", "cause", "diff", "close", "status", "finish")}
     for one in p.values():
@@ -1530,6 +1599,8 @@ def main():
     for name in ("review", "prepare"):
         p[name].add_argument("--hide", nargs="+", action="extend", default=[])
         p[name].add_argument("--seen", action="store_true")
+    p["prepare"].add_argument("--urgent", default="")
+    p["finish"].add_argument("--unseen", default="")
     p["reviewed"].add_argument("--findings", type=int, required=True)
     p["snap"].add_argument("file", nargs="*")
     p["undo"].add_argument("file", nargs="+")
@@ -1562,14 +1633,15 @@ def main():
     elif given.command == "prepare":
         if given.name == "codex":
             fail("Имя codex занято: в этой копии работает сам Codex.")
-        place, _, _, closed = prepare(run, given.name, given.seen)
+        place, _, _, closed = prepare(run, given.name, given.seen, given.urgent)
         print(f"Копия: {place.as_posix()}\nЗадание: {run.name}/task-{given.name}.md\nЗакрыто файлов: {closed}")
     elif given.command == "reviewed":
-        still_open(run)
         if given.name not in run.data["prepared"]:
             fail(f"Копии «{given.name}» в этом круге не было: сначала prepare.")
         record(run, run.data["prepared"][given.name], given.name, given.findings)
         remove(run.path / "copies" / given.name)
+        if over(run):
+            print("Это был последний взгляд. Код больше не меняй: что стоит чинить, назови в отчёте с советом. Утечка или потеря данных — исправь и покажи ещё раз: prepare --urgent ЧТО.")
         remind(run)
     elif given.command == "snap":
         snap(run, given.file)
@@ -1588,9 +1660,7 @@ def main():
     elif given.command == "status":
         status(run)
     elif given.command == "finish":
-        sweep(run.path)
-        run.log("запуск закончен")
-        print(f"Копии и пробные файлы удалены. Журнал: {run.name}/log.md" + (f"\nФайлы, убранные откатом, остались: {run.name}/undone" if (run.path / "undone").exists() else ""))
+        finish(run, given.unseen)
 
 
 if __name__ == "__main__":
