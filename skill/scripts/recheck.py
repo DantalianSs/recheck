@@ -1521,14 +1521,14 @@ def main():
     p.add_argument("--base")
     p.add_argument("--paths", nargs="+")
     p.add_argument("--files", nargs="+")
-    p.add_argument("--hide", nargs="+", default=[])
+    p.add_argument("--hide", nargs="+", action="extend", default=[])
     p = {name: commands.add_parser(name) for name in ("review", "prepare", "reviewed", "snap", "undo", "reject", "cause", "diff", "close", "status", "finish")}
     for one in p.values():
         one.add_argument("run")
     for name in ("prepare", "reviewed"):
         p[name].add_argument("name")
     for name in ("review", "prepare"):
-        p[name].add_argument("--hide", nargs="+", default=[])
+        p[name].add_argument("--hide", nargs="+", action="extend", default=[])
         p[name].add_argument("--seen", action="store_true")
     p["reviewed"].add_argument("--findings", type=int, required=True)
     p["snap"].add_argument("file", nargs="*")

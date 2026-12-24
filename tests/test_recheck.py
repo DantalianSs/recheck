@@ -505,6 +505,12 @@ class Closed(Case):
         self.start("--hide", "ignored", "./nothing/**/*.py")
         self.assertIn("проверь написание: nothing/**/*.py", self.said)
 
+    def test_hide_may_be_written_twice(self):
+        self.project(**{f"{folder}/a.py": "s\n" for folder in ("first", "second", "third", "fourth")})
+        self.put("new.py")
+        self.call("review", self.start("--hide", "first", "--hide", "second"), "--hide", "third", "--hide", "fourth")
+        self.assertEqual([f for f in self.files() if "/" in f], [])
+
     def test_every_file_is_named_before_it_is_shown(self):
         self.project()
         self.put("new.py")
