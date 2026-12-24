@@ -183,7 +183,7 @@ BORDER = r"""\\[nrt]|\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|[ "'`]-
 # A key without such a beginning is told by what it is called; the last names are the way into a Telegram account. Between the name and the value stand a few signs, or also a type, or the place to look first:
 # api_key = "…", "clientSecret": "…", setenv("TOKEN", "…"), --token …, apiKey: string = "…", ApiKey { get; set; } = "…", <add key="Token" value="…"/>, key = process.env.KEY || "…"
 NAME = "|".join("".join(f"[{c.upper()}{c}]" if c.isalpha() else c for c in word) for word in ("key", "token", "secret", "pass", "pwd", "cred", "api_?hash", "string_?session", "session_?string"))
-FIELD = f"(?:{NAME})(?![Ii][SsZz])[A-Za-z0-9_]{{0,40}}" + r"""(?:["'`]?(?:[][ .&<>*|?!=():\t][][A-Za-z0-9_ .&<>*|?!=():\t]{0,60})?(?:=>?|<-|[|][|]|[?][?:]| or|:|[(]) *["'`]|["'`][)]?, *["'`\\]{1,3}| *[{] *get;[^=]{1,30}= *["'`]|[]["'`=:>(){}|?*\\ \t]{1,8})"""
+FIELD = f"(?:{NAME})(?![Ii][SsZz])(?:[A-Za-z0-9_]|-(?=[A-Za-z0-9])){{0,40}}" + r"""(?:["'`]?(?:[][ .&<>*|?!=():\t][][A-Za-z0-9_ .&<>*|?!=():\t]{0,60})?(?:=>?|<-|[|][|]|[?][?:]| or|:|[(]) *["'`]|["'`][)]?, *["'`\\]{1,3}| *[{] *get;[^=]{1,30}= *["'`]|[]["'`=:>(){}|?*\\ \t]{1,60})"""
 AUTH = r"""(?:[Bb](?:earer|asic)|[Aa]uthorization["': ]+[A-Za-z-]+) """
 # git finds the lines where a key may stand, Python decides. With ".*" git would take a minute for a JSON file in one line
 HINT = f"(^|[^A-Za-z0-9]|{BORDER})(({SURE}|{WORDY}){BODY}|{'|'.join(a + b for a, b in EXACT.items())})|({NAME}|[Bb]earer|[Bb]asic|[Aa]uthorization).{{0,120}}({BODY}|{MIXED})" + r"""|://[^][ "'`<>/:@?#]*:[^][ "'`<>/@]{6,}@"""
@@ -197,7 +197,7 @@ CALLED = re.compile(rf"""(?:(?P<name>{FIELD})|{AUTH})(?:(?P<body>(?:django{SIGN}
 ADDRESS = re.compile(r"""://(?P<who>[^][ "'`<>/:@?#\s]*):(?!\d{1,5}[?#]\w+=)(?P<body>[^][ "'`<>/@\s]{6,})@(?!sha256:)""")
 NO_PASSWORD = re.compile(r"[$%#\\]*[{(].*[)}]\w?|&lt;.*&gt;|[$]+(env:)?\w+|%+\w+%+|(%[a-z])+|[x*.]+|__.*__|(?-i:_*[A-Z]+\d{0,2}(_+([A-Z]+\d{0,2}|\d{1,2}))+_*)|[-_.!]*((my|your|the|some|test|db|user|app|super|top|root|admin|postgres|mysql|secret|pass|password|passwd|pwd|pw|пароль|example|change|me|here)[-_.!]*)+\d{0,3}", re.I)       # a variable, stars or words that stand for a password
 SAMPLE = re.compile("example|placeholder|dummy|change.?me|redacted|1234567|abcdefg|00000|chacha20|^sha[0-9]+-", re.I)
-NO_SECRET = re.compile("public|publish|pubkey|finger|fpr|recv|gpg_?keys?[^a-z]|sha[0-9]|digest|checksum", re.I)
+NO_SECRET = re.compile("public|publishable|pubkey|finger|fpr|recv|gpg_?keys?[^a-z]|sha[0-9]|digest|checksum", re.I)
 KIND = str.maketrans(dict.fromkeys(string.ascii_lowercase, "a") | dict.fromkeys(string.ascii_uppercase, "A") | dict.fromkeys(string.digits, "0"))
 
 
@@ -232,11 +232,16 @@ def keys_in(m):
         sure = len(set(body)) > 7 and any(re.search("[A-Z0-9]", run) for run in re.findall("[A-Za-z0-9]{8,}", body))
         return [body.rstrip("=./~+-_")] if sure else []
     if m.re is CALLED and m["name"]:
-        name = re.search(r"[\w-]*$", m.string[max(0, m.start() - 40):m.start()])[0] + m["name"]                  # the whole name: PUBLIC_KEY, keyFingerprint
-        if NO_SECRET.search(name) or not name.startswith("--") and not re.search(r"""[=:>(|?,]|\s["']$""", m["name"]):       # DROP FOREIGN KEY FK_8D93D649F5B7AF75
+        before = m.string[max(0, m.start() - 40):m.start()]
+        name = re.search(r"(?:\\[nrt])?([\w-]*)\Z", before)[1] + m["name"]                  # the whole name: PUBLIC_KEY, keyFingerprint
+        spaced = re.fullmatch(r"[\w-]+\s+`?", name)                                # "ENV API_KEY …"
+        index = re.match(r"(?i:keys?)\s", name) and (re.search(r"((?i:unique|primary|foreign|fulltext|spatial)|ADD|DROP|RENAME)\s+$", before) or re.search(r"(^|[\n,(]|\\n)\s*$", before) and re.match(r"[`\"]?\s*\(", m.string[m.end():m.end() + 9]))      # "DROP FOREIGN KEY FK_8D93D649F5B7AF75", "KEY `name` (`column`)"
+        version = re.match(r"v?\d+\.\d+\.\d+-([\w.]+[.-])?\d{8,14}-[0-9a-f]{7,12}(?![0-9A-Za-z])", body)            # "go-keychain v0.0.0-20190712205309-48d3d31d256d"
+        if NO_SECRET.search(name) or index or version or not (spaced or name.startswith("--") or re.search(r"""[=:>(|?,]|\s["']$""", m["name"])):
             return []
-        named = name.rstrip()[-1] == "(" and not re.search("[!@$^*(]", body) or re.match(r"[A-Za-z_]+\.", body) or name[-1] in " \t{" and m["end"] in tuple(";,)}]") and re.fullmatch(r"[A-Za-z_]\w*", body) and len(re.findall(r"\d", body)) < 4
-        if name[-1] not in "\"'`" and named or re.match("0[xX](.{1,31}|.{40})$", body):                          # without quotes it may be a name from the code; and a number of less than 128 bits or an address in Ethereum is no key
+        called = name.rstrip()[-1] == "(" and not re.search("[!@$^*(]", body) or re.match(r"[A-Za-z_]+\.", body) and (body[:5] in ("this.", "self.") or not any(map(drawn, re.findall("[A-Za-z0-9]{20,}", body))))          # "getToken(…", "self.key…"
+        typed = name[-1] in " \t{" and re.fullmatch(r"[A-Za-z_]\w*", body) and (re.match("[A-Z][a-z]", name) and body[0].islower() and len(body) < 28 if spaced else m["end"] in tuple(";,)}]") and len(re.findall(r"\d", body)) < 4)      # "SecretKey aes256GcmKeyV2x;", "{token: getToken2x4}"
+        if name[-1] not in "\"'`" and (called or typed) or re.match("0[xX](.{1,31}|.{40})$", body):                          # without quotes it may be a name from the code; and a number of less than 128 bits or an address in Ethereum is no key
             return []
     whole = re.fullmatch("(?=.*[a-z])(?=.*[A-Z])[A-Za-z0-9]{28,}", re.sub("[+/_-]|=+$", "", body))              # base64 is one string: "+", "/", "-" and "_" do not cut it
     sure = any(map(drawn, re.findall("[A-Za-z0-9]{12,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}", body))) or whole and (drawn(whole[0]) or m.re is KEY and len(set(whole[0])) > 23) or re.search("[!@$^*(]", body) and drawn(body)
