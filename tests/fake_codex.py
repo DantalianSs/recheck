@@ -23,12 +23,18 @@ if sys.argv[1] == "app-server":
     # Both answers in one piece, the way the real one sometimes sends them.
     os.write(1, (json.dumps({"id": 1, "result": {}}) + "\n" + json.dumps({"id": 2, "result": answer}) + "\n").encode())
     time.sleep(30)
+elif sys.argv[1] == "sandbox":                                      # Windows looks through it before the code is shown
+    file, place, said = Path(sys.argv[-1]), Path(sys.argv[sys.argv.index("-C") + 1]), plan.get("sandbox", "")
+    if "git" in sys.argv:
+        print(plan.get("git", "seen: after"))
+    else:
+        print(file.read_text() if place in file.parents and said in ("", "open") or said == "open" else said or "Access is denied.")
 else:
     arguments = sys.argv[1:]
     place = Path(arguments[arguments.index("-C") + 1])
-    git = lambda *a: subprocess.run(["git", *a], cwd=place, capture_output=True, text=True, errors="surrogateescape").stdout
-    seen = {"arguments": arguments, "task": sys.stdin.read(), "diff": git("diff", "HEAD~1", "HEAD"), "commits": git("log", "--all", "--format=%s").split(), "objects": git("rev-list", "--all", "--objects"),
-            "files": sorted(str(p.relative_to(place)) for p in place.rglob("*") if p.is_file() and ".git/" not in str(p))}
+    git = lambda *a: subprocess.run(["git", *a], cwd=place, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape").stdout
+    seen = {"arguments": arguments, "pid": os.getpid(), "task": sys.stdin.buffer.read().decode("utf-8"), "diff": git("diff", "HEAD~1", "HEAD"), "commits": git("log", "--all", "--format=%s").split(), "objects": git("rev-list", "--all", "--objects"),
+            "files": sorted(p.relative_to(place).as_posix() for p in place.rglob("*") if p.is_file() and ".git/" not in p.as_posix())}
     (box / f"seen-{len(list(box.glob('seen-*')))}.json").write_text(json.dumps(seen))
     if plan.get("touch"):
         (place / plan["touch"]).write_text("changed by the reviewer")

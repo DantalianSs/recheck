@@ -19,22 +19,43 @@ The project itself is only read, except for "undo". Everything is kept in ~/.loc
 Exit codes: 0 fine, 1 mistake in the call, 3 the review did not happen, 4 the five-hour limit is used up, 5 the weekly one.
 """
 import argparse
+import bisect
 import collections
+import concurrent.futures
 import contextlib
+import csv
 import datetime
-import fcntl
+import errno
+import filecmp
 import fnmatch
+import functools
+import glob
 import hashlib
 import json
 import os
+import queue
 import re
-import select
 import shutil
+import signal
+import stat
 import string
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import zipfile
 from pathlib import Path
+
+WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
+if WINDOWS:
+    import _winapi
+    import ctypes
+    import msvcrt
+    os.environ["NoDefaultCurrentDirectoryInExePath"] = "1"        # otherwise Windows looks for git and Codex first of all in the current folder, and that is the project
+else:
+    import fcntl
+os.environ["PATH"] = os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p)) or os.path.dirname(sys.executable)          # a relative path means the folder where we stand, and somebody's code lies there. An empty PATH means it too
 
 SKILL = Path(__file__).resolve().parent.parent
 STATE = Path(os.environ.get("RECHECK_STATE") or Path.home() / ".local/state/recheck")
@@ -54,12 +75,23 @@ MINUTES = 90             # a review that takes longer is broken
 COPY_LIMIT_MB = 2000     # more dependencies than this are not copied
 BIG = 1_000_000          # bytes: a file outside git that is larger is a dump, not code
 
+# What Codex opens to the reviewer by itself. A program from any other place is opened alone or with its own folder: see "tools".
+SYSTEM = ([os.environ[name] for name in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData") if name in os.environ] if WINDOWS
+          else ["/System", "/Applications", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec", "/usr/share"] if MAC
+          else ["/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/nix/store", "/run/current-system/sw"])
+# On a Mac programs are put into places of their own: the tools of Apple with git and python3, Python and Java from their own sites, Homebrew and MacPorts.
+# Of the last two only the programs: "var" and the rest of "etc" are data and settings of local servers.
+MAC_TOOLS = ["/Library/Developer", "/Library/Frameworks", "/Library/Java", "/Library/Java/JavaVirtualMachines/*", "/usr/local/go", "/nix/store", "/run/current-system/sw",
+             *(f"{top}/{part}" for top in ("/opt/homebrew", "/usr/local", "/opt/local") for part in ("bin", "sbin", "lib", "libexec", "opt", "Cellar", "Caskroom", "Frameworks", "Library", "share", "include",
+                                                                                                    "etc/ca-certificates", "etc/openssl@*/openssl.cnf", "etc/openssl@*/cert.pem", "etc/php", "etc/fonts"))]      # without these node, php and others do not even start
+MAC_CLOSED = ["/private/tmp", "/private/var/tmp"]      # open by default, and full of files of other programs. The reviewer has a folder of its own for that
+
 # Never reaches the reviewer, whether git tracks it or not: keys, passwords and anything that is already signed in somewhere.
 SECRET = re.compile(r"""
-      \.env(rc|[-_.].*)? | .*\.env | \.dev\.vars.* | \.?secrets?([-_.].*)?\.(json|ya?ml|toml|ini|txt) | \.secrets?
+      \.env(rc|[-_.].*)? | .*\.env | \.dev\.vars.* | \.?secrets?([-_.].*)?\.(json|ya?ml|toml|ini|txt|plist|xcconfig) | \.secrets?
     | .*credentials(.*\.(json|ya?ml|toml|ini|txt|csv|xml))? | .*passwords?\.(txt|csv|json) | \.?vault[-_]pass.*
     | auth\.json | token\.(json|pickle) | client_secret.*\.json | .*service.*account.*\.json | .*firebase-adminsdk.*\.json | .*[-_]key\.json | local\.settings\.json | wp-config\.php
-    | .*\.(pem|key|p8|p12|pfx|jks|keystore|keytab|ppk|ovpn|kdbx) | id_(rsa|dsa|ecdsa|ed25519).*
+    | .*\.(pem|key|p8|p12|pfx|jks|keystore|keytab|ppk|ovpn|kdbx|keychain(-db)?|mobileprovision) | id_(rsa|dsa|ecdsa|ed25519).*
     | [._]netrc | \.(npmrc|pypirc|pgpass|my\.cnf|htpasswd|git-credentials|s3cfg|boto) | rclone\.conf | kubeconfig.* | .*\.kubeconfig | .*\.tfvars(\.json)? | .*\.tfstate(\..*)?
     | .*\.har | .*storage.*state.*\.json | cookies.*\.(json|txt) | logins(-backup)?\.json | signedinuser\.json | local\ state
     | ((.*\ )?(cookies(\.binarycookies)?|(login|web)\ data(\ for\ account)?) | .*\.(session|db3?|sqlite3?))(-(wal|shm|journal))?
@@ -75,6 +107,9 @@ PERSONAL = set("jpg jpeg png heic heif avif webp gif bmp tif tiff psd pdf epub m
                " eml mbox mht mhtml vcf ics zip gz tgz tar bz2 xz zst 7z rar dump bak log".split())
 HEAVY = ["node_modules", ".venv", "venv"]         # dependencies; "vendor" too, when a package manager has made it
 VENDOR = ["autoload.php", "composer", "modules.txt", "bundle"]
+PACKAGES = re.compile(r"(?:.*/)?site-packages/(?P<python>[^/]+)|(?:.*/)?node_modules/(?P<npm>(?:@[^/]+/)?[^/]+)|(?:.*?/)??vendor/(?P<composer>[^/]+/[^/]+)", re.I)          # where a package begins, and its name
+# What git ignores is private, but not this: it is built from code that can be seen, and without it a package does not start.
+BUILT = re.compile(r"(^|/)(dist|build|generated)/|(^|/)_*version_*\.\w+$|_pb2(_grpc)?\.pyi?$|\.(so|pyd|dll|dylib|mo)$", re.I)
 PAPERS = re.compile(r"(^|/)(tests?|__tests__|spec|fixtures?|e2e)(/|$)|(\.|_|-)(test|spec)\.\w+$|(^|/)test_[^/]+$|\.(md|snap|svg)$")
 NOT_CODE = re.compile(PAPERS.pattern + r"|\.(txt|lock|json|csv)$|(^|/)pnpm-lock\.yaml$")      # not counted as lines, but a change in package.json is a change
 # Money, data, access: a change that touches these never takes the short way.
@@ -110,17 +145,58 @@ def write(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8", errors="surrogateescape")
 
 
+def deep(path):
+    """Windows reaches a path of more than 260 letters only when it is written like this."""
+    path = os.path.abspath(path)
+    return path if not WINDOWS or path.startswith("\\\\?\\") else "\\\\?\\UNC" + path[1:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
+def linked(one):
+    """Is this path or entry of a folder a link, or a junction? This is how Windows links folders, and Python does not call it a link."""
+    if one.is_symlink() or not WINDOWS:
+        return one.is_symlink()
+    return (one.stat(follow_symlinks=False) if isinstance(one, os.DirEntry) else os.lstat(one)).st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+def walk(top, into=lambda name: True):
+    """Everything below this folder, with names as git writes them. A link is named but never followed: in the packages of pnpm links go round in circles."""
+    rest = [""]
+    while rest:
+        base = rest.pop()
+        try:
+            with os.scandir(os.path.join(top, base.replace("/", os.sep))) as found:
+                rows = list(found)
+        except OSError:                                           # nobody can read it
+            continue
+        for entry in rows:
+            yield base + entry.name, entry
+            if entry.is_dir(follow_symlinks=False) and not linked(entry) and into(base + entry.name):
+                rest.append(base + entry.name + "/")
+
+
 def remove(path):
-    """A reviewer may have left folders nobody can write to: they have to go as well."""
-    subprocess.run(["chmod", "-R", "u+rwX", str(path)], capture_output=True)
-    shutil.rmtree(path, ignore_errors=True)
+    """A reviewer may have left folders nobody can write to, and on Windows the files of git are read-only: they have to go as well."""
+    if WINDOWS:
+        for _, entry in walk(deep(path)):
+            if not linked(entry):
+                os.chmod(entry.path, stat.S_IWRITE)
+    else:
+        subprocess.run(["chmod", "-R", "u+rwX", str(path)], capture_output=True)
+    shutil.rmtree(deep(path), ignore_errors=True)
 
 
 def inside(root, name, known=()):
     """A name relative to the project. From the current folder, if there is or was such a file, otherwise from the root: that is how we print names."""
     here = Path.cwd() if root in (Path.cwd(), *Path.cwd().parents) else root
-    near, far = (os.path.relpath(folder / name, root) for folder in (here, root))
+    near, far = (relative(folder / name, root) for folder in (here, root))
     return far if there(root, far, known) and not there(root, near, known) else near
+
+
+def relative(path, root):
+    try:
+        return Path(os.path.relpath(path, root)).as_posix()
+    except ValueError:                                            # another disk of Windows
+        return ".."
 
 
 def there(root, name, known):
@@ -144,7 +220,7 @@ def listed(names, path):
     if len(names) <= 12:
         return brief(names)
     path.write_text("\n".join(names) + "\n", encoding="utf-8", errors="surrogateescape")
-    return f"{brief(names)} (все имена: {path})"
+    return f"{brief(names)} (все имена: {path.as_posix()})"
 
 
 # ---------------------------------------------------------------- keys inside the files
@@ -153,7 +229,7 @@ def listing(text):
     return "|".join(re.sub("#.*", "", text).split())
 
 
-# How a key begins. Both git grep -E and Python read these lists. No ordinary word begins like this:
+# How a key begins. No ordinary word begins like this:
 SURE = listing(r"""
     sk-ant-[a-z]+[0-9]+- sk-or-v1- sk\.eyJ nvapi- tvly- pcsk_ tgp_v1_ lsv2_[a-z]{2}_                          # Anthropic, OpenRouter, Mapbox, Nvidia, Tavily, Pinecone, Together, LangSmith
     gh[oprsu]_ github_pat_ gl(pat|dt|rt|cbt|ptt|ft|soat|agent|oas|ffct|imt)- GR1348941 _gitlab_session= ATBB   # GitHub, GitLab, Bitbucket
@@ -182,11 +258,14 @@ MIXED = SIGN + "{40,}"                            # this is how Django makes its
 BORDER = r"""\\[nrt]|\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|[ "'`]-[A-Za-z]"""      # a letter before a key that is not a part of it: "\nghp_…", "%3Dghp_…", "-pghp_…"
 # A key without such a beginning is told by what it is called; the last names are the way into a Telegram account. Between the name and the value stand a few signs, or also a type, or the place to look first:
 # api_key = "…", "clientSecret": "…", setenv("TOKEN", "…"), --token …, apiKey: string = "…", ApiKey { get; set; } = "…", <add key="Token" value="…"/>, key = process.env.KEY || "…"
-NAME = "|".join("".join(f"[{c.upper()}{c}]" if c.isalpha() else c for c in word) for word in ("key", "token", "secret", "pass", "pwd", "cred", "api_?hash", "string_?session", "session_?string"))
+NAMES = ("key", "token", "secret", "pass", "pwd", "cred", "api_?hash", "string_?session", "session_?string")
+NAME = "|".join("".join(f"[{c.upper()}{c}]" if c.isalpha() else c for c in word) for word in NAMES)
 FIELD = f"(?:{NAME})(?![Ii][SsZz])(?:[A-Za-z0-9_]|-(?=[A-Za-z0-9])){{0,40}}" + r"""(?:["'`]?(?:[][ .&<>*|?!=():\t][][A-Za-z0-9_ .&<>*|?!=():\t]{0,60})?(?:=>?|<-|[|][|]|[?][?:]| or|:|[(]) *["'`]|["'`][)]?, *["'`\\]{1,3}| *[{] *get;[^=]{1,30}= *["'`]|[]["'`=:>(){}|?*\\ \t]{1,60})"""
 AUTH = r"""(?:[Bb](?:earer|asic)|[Aa]uthorization["': ]+[A-Za-z-]+) """
-# git finds the lines where a key may stand, Python decides. With ".*" git would take a minute for a JSON file in one line
-HINT = f"(^|[^A-Za-z0-9]|{BORDER})(({SURE}|{WORDY}){BODY}|{'|'.join(a + b for a, b in EXACT.items())})|({NAME}|[Bb]earer|[Bb]asic|[Aa]uthorization).{{0,120}}({BODY}|{MIXED})" + r"""|://[^][ "'`<>/:@?#]*:[^][ "'`<>/@]{6,}@"""
+# These patterns are slow, so they do not get the whole text. Beginnings of keys are looked for among its long words, each of them once; names and addresses only in lines with one of these marks.
+# git grep would find them as well, but on a Mac it takes minutes for that
+WORD = re.compile(rb"[A-Za-z0-9_./+=~:|%-]{16,}")         # all signs that stand in a key with such a beginning
+MARKS = {*(max(name.split("_?"), key=len).encode() for name in NAMES), b"bearer", b"basic", b"authorization", b"://"}
 PEM = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?P<body>(?:(?!-----BEGIN ).)*?)(?=-----END )", re.S)
 # The last line of a private key may be too short to be looked for: it is covered where it stands, after a covered one. A quote or the end of a line stands on both sides of it, but not of a name in the code
 TAIL = re.compile(r"""(\A[\d+/=]{0,80}\s[\s#*>+|/-]{0,80}|["'`]|\\[nrt\n][ \t]*|&#\w+;)((?:\\u00[0-9A-Fa-f]{2}|\\/|[A-Za-z0-9+/=]){1,60})(?=["'`]|\\+[nrt]|&#|\s*(?:\n|\Z))""")
@@ -261,16 +340,41 @@ def ending(m):
     return head + zero + TAIL.sub(lambda t: t[1] + zeros(t[2], 0), end) if zero else m[0]
 
 
+def marked(text):
+    """The lines of this text where a key may have its name, or a password its address."""
+    low, found = text.lower(), set()
+    for mark in MARKS:
+        at = low.find(mark)
+        while at >= 0:
+            end = low.find(b"\n", at)
+            end = len(low) if end < 0 else end
+            found.add((low.rfind(b"\n", 0, at) + 1, end))
+            at = low.find(mark, end)
+    return [text[begin:end] for begin, end in sorted(found)]
+
+
 class Keys:
     """Keys and passwords that stand right in the code. The file stays in sight, only the key is covered, and in every other place where it stands as well."""
 
     def __init__(self):
         self.found = {}                                           # key: its turn and its number
 
-    def learn(self, text):
-        for pattern in (PEM, KEY, COUNTED, CALLED, ADDRESS):
+    def learn(self, text, *patterns):
+        for pattern in patterns or (PEM, KEY, COUNTED, CALLED, ADDRESS):
             for key in (key for m in pattern.finditer(text) for key in keys_in(m)):
                 self.found.setdefault(key, (pattern in (CALLED, ADDRESS), -len(key), len(self.found) + 1))
+
+    def finder(self):
+        """A question to a text: does one of the keys stand in it? There may be thousands, as lines of test certificates. Then the long ones are looked for only in long words, and by their first signs."""
+        known, begins = [key.encode("utf-8", "surrogateescape") for key in self.found], {}
+        if len(known) > 100:
+            for key in filter(WORD.fullmatch, known):
+                begins.setdefault(key[:16], []).append(key)
+            known = [key for key in known if not WORD.fullmatch(key)]
+
+        def held(word):
+            return any(word.startswith(key, n) for n in range(len(word) - 15) for key in begins.get(word[n:n + 16], ()))
+        return lambda text: any(key in text for key in known) or bool(begins) and any(map(held, set(WORD.findall(text))))
 
     def cover(self, text):
         for key in sorted(self.found, key=self.found.get):        # first those with a beginning that tells whose key it is, that stays; then the longest: one password may be the beginning of another
@@ -287,7 +391,8 @@ class Shadow:
     """Keeps every state of the code in a git repository of its own. The .git of the project is only read."""
 
     def __init__(self, run):
-        self.run, self.root, self.git, self.keys, self.studied = run, Path(run.data["root"]), run.path / "shadow.git", Keys(), []
+        self.run, self.root, self.git, self.keys = run, Path(run.data["root"]), run.path / "shadow.git", Keys()
+        self.listed, self.learned, self.holding = {}, set(), {}   # files of every state; contents whose keys are known already; and in which of them stands one of so many keys
 
     def call(self, *arguments, tree=None, index=None, data=None, fault="", nothing=0):
         env = {"GIT_DIR": str(self.git), "GIT_WORK_TREE": str(tree or self.root), "LC_ALL": "C", **({"GIT_INDEX_FILE": str(index)} if index else {})}
@@ -301,9 +406,13 @@ class Shadow:
         if self.run.data["git"]:                                  # borrow the objects of the project, copy nothing
             objects, own = (Path(out("git", "rev-parse", "--path-format=absolute", "--git-path", name, cwd=self.root).strip()) for name in ("objects", "info/exclude"))
             (self.git / "objects/info").mkdir(exist_ok=True)
-            (self.git / "objects/info/alternates").write_text(f"{objects}\n")
-            ignore += own.read_text(errors="replace").splitlines() if own.exists() else []
-        (self.git / "info/exclude").write_text("\n".join(ignore) + "\n")
+            (self.git / "objects/info/alternates").write_bytes(objects.as_posix().encode("utf-8", "surrogateescape") + b"\n")
+            ignore += own.read_text(encoding="utf-8", errors="surrogateescape").splitlines() if own.exists() else []
+            for row in out("git", "config", "--get-regexp", r"^core\.(autocrlf|eol|filemode|ignorecase|precomposeunicode|symlinks)$", cwd=self.root, nothing=1).splitlines():
+                name, _, value = row.partition(" ")               # the project says how its files look on the disk; "ignorecase" alone means "true"
+                out("git", "--git-dir", str(self.git), "config", name, value if " " in row else "true")
+        out("git", "--git-dir", str(self.git), "config", "core.longpaths", "true")
+        (self.git / "info/exclude").write_bytes(("\n".join(ignore) + "\n").encode("utf-8", "surrogateescape"))
 
     def take(self):
         """The code as it is now: what git tracks at this moment, and of everything else only what is not private."""
@@ -321,16 +430,59 @@ class Shadow:
         self.call("update-index", "--add", "--remove", "-z", "--stdin", data=lines(self.loose), fault=fault)
         return self.call("write-tree")
 
+    def filters(self, names):
+        """What stands between git and the disk for these files. Only the project's own git knows all its rules."""
+        ask, data = ("check-attr", "-z", "--stdin", "filter"), "".join(n + "\0" for n in names)
+        rules = (out("git", *ask, cwd=self.root, data=data) if self.run.data["git"] else self.call(*ask, data=data)).split("\0")
+        return {n: rule for n, rule in zip(rules[::3], rules[2::3]) if rule not in ("unspecified", "unset")}
+
+    def exact(self, tree):
+        """The same state as it lies on the disk, for "undo": git keeps a text with other line ends, and a filter may take a password or the results of a notebook out of it. What differs goes into one file, because thousands of small ones take a minute on Windows.
+        Only the large files of Git LFS and the like are left to it: they lie in a storage of their own."""
+        rows, rights = self.rows(tree), []
+        names = [n for n in rows if rows[n][0].startswith("100") and n not in self.still]
+        large = {n for n, rule in self.filters(names).items() if re.search("lfs|annex", rule)}
+        with zipfile.ZipFile(self.git / "exact.new", "w") as kept:
+            for name in names:
+                (mode, _, blob), key = rows[name], name.encode("utf-8", "surrogateescape").hex()
+                if name in large:
+                    kept.writestr(key + ".large", b"")
+                    continue
+                with contextlib.suppress(FileNotFoundError):
+                    text = Path(deep(self.root / name)).read_bytes()
+                    if hashlib.new("sha1" if len(blob) == 40 else "sha256", b"blob %d\0" % len(text) + text).hexdigest() != blob:
+                        kept.writestr(key, text)
+                    right = mode if WINDOWS else "100755" if os.access(self.root / name, os.X_OK) else "100644"
+                    rights += [f"{right} {blob}\t{name}"] * (right != mode)
+        os.replace(self.git / "exact.new", self.git / "exact.zip")
+        return self.edit(tree, rights)
+
+    def lay(self, name, tree):
+        """Returns this file as it lay on the disk in the state that "exact" has kept."""
+        (mode, _, blob), key, path = self.rows(tree)[name], name.encode("utf-8", "surrogateescape").hex(), Path(deep(self.root / name))
+        if mode.startswith("100") and self.run.data["exact"]:
+            with zipfile.ZipFile(self.git / "exact.zip") as kept:
+                if key + ".large" not in kept.namelist():
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(kept.read(key) if key in kept.namelist() else self.text(blob).encode("utf-8", "surrogateescape"))
+                    if mode == "100755":
+                        path.chmod(path.stat().st_mode | (path.stat().st_mode & 0o444) >> 2)
+                    return
+        self.call("restore", "--source", tree, "--worktree", "--", ":(literal)" + name)
+
     def visible(self, names):
         """Of these files the ones a reviewer may see. What is encrypted in git lies open on the disk: once closed, it is closed to the end of the run."""
-        ask, data = ("check-attr", "-z", "--stdin", "filter"), "".join(n + "\0" for n in names)
-        rules = (out("git", *ask, cwd=self.root, data=data) if self.run.data["git"] else self.call(*ask, data=data)).split("\0")       # only the project's own git knows all its rules
-        coded = {*self.run.data["coded"], *(n for n, rule in zip(rules[::3], rules[2::3]) if re.search("crypt|sops|secret|vault|openssl|gpg", rule))}
+        coded = {*self.run.data["coded"], *(n for n, rule in self.filters(names).items() if re.search("crypt|sops|secret|vault|openssl|gpg", rule))}
         self.run.data["coded"] = sorted(coded)
         return [n for n in names if n not in coded and not hidden(n, self.run.data["hide"])]
 
     def files(self, tree):
-        return [n for n in self.call("ls-tree", "-r", "--name-only", "-z", tree).split("\0") if n]
+        return list(self.rows(tree))
+
+    def dark(self, shown, *trees):
+        """Files of the project that the reviewer does not get: first those that we close, then those that git ignores. Of whole ignored folders nothing is said."""
+        ignored = self.call("ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z").split("\0") if self.run.data["git"] else []
+        return {*(n for tree in trees for n in self.files(tree)), *self.others, *self.run.data["coded"]} - shown, {n for n in ignored if n and n[-1] != "/"} - shown
 
     def diff(self, *arguments):
         return self.call("diff", "--no-ext-diff", "--no-color", "--no-renames", *arguments)
@@ -356,14 +508,32 @@ class Shadow:
         return self.call("write-tree", index=index)
 
     def rows(self, tree):
-        """Every file of this state: its mode, type and id."""
-        return {row.split("\t", 1)[1]: row.split("\t", 1)[0].split() for row in self.call("ls-tree", "-r", "-z", tree).split("\0") if row}
+        """Every file of this state: its mode, type and id. A state never changes, so git is asked once."""
+        if tree not in self.listed:
+            self.listed[tree] = {row.split("\t", 1)[1]: row.split("\t", 1)[0].split() for row in self.call("ls-tree", "-r", "-z", tree).split("\0") if row}
+        return self.listed[tree]
+
+    def blobs(self, tree):
+        return {blob for _, kind, blob in self.rows(tree).values() if kind == "blob"}
 
     def text(self, blob):
         return out("git", "--git-dir", str(self.git), "cat-file", "blob", blob)
 
-    def search(self, tree, *what, among=(), data=None):
-        return self.call("grep", "-a", "--no-color", "--no-recurse-submodules", *what, tree, "--", *(among if len(among) < 2000 else ()), data=data, nothing=1, fault="Поиск ключей в коде не получился")
+    def texts(self, blobs):
+        """These contents one after another: all at once they may not fit into the memory."""
+        if not blobs:
+            return
+        with tempfile.TemporaryFile() as asked:
+            asked.write("".join(blob + "\n" for blob in blobs).encode())
+            asked.seek(0)
+            process = subprocess.Popen(["git", "--git-dir", str(self.git), "cat-file", "--batch"], stdin=asked, stdout=subprocess.PIPE)
+            for blob in blobs:
+                head = process.stdout.readline().split()          # "<id> blob <size>", or "<id> missing", or nothing when git is gone
+                text = process.stdout.read(int(head[2]) + 1) if len(head) == 3 else b""
+                if not text.endswith(b"\n") or len(text) != int(head[2]) + 1:
+                    fail(f"Поиск ключей в коде не получился: git не отдал содержимое {blob}")
+                yield blob, text[:-1]
+            process.communicate()
 
     def study(self, *trees):
         """Learns the keys of the request, of these states and of all that this run has seen before: a key that had its name in the first round may stand without it in the third."""
@@ -371,19 +541,25 @@ class Shadow:
         self.keys.learn(data["where"] + "\n" + (request.read_text(encoding="utf-8") if request.exists() else ""))
         data["studied"] = [t for t in dict.fromkeys([*data["studied"], data.get("before"), data.get("first"), *trees]) if t]
         for tree in data["studied"]:
-            if tree not in self.studied:
-                among = [":(literal)" + n for n in self.names(self.studied[-1], tree)] if self.studied else []         # of every further state only what is new in it
-                self.studied.append(tree)
-                armored = [n.split(":", 1)[1] for n in self.search(tree, "-l", "-z", "-F", "-e", "PRIVATE KEY", among=among).split("\0") if n]
-                rows = self.rows(tree) if armored else {}
-                for part in (self.search(tree, "-h", "-E", "-e", HINT, among=among), *(self.text(rows[n][2]) for n in armored)):
-                    self.keys.learn(part)
+            fresh, words, lines = self.blobs(tree) - self.learned, {}, []
+            for _, text in self.texts(sorted(fresh)):
+                words.update((text[max(0, m.start() - 1):m.end()], 0) for m in WORD.finditer(text))         # with the sign before it: a key does not begin in the middle of a word
+                lines += marked(text)
+                if b"PRIVATE KEY" in text:
+                    self.keys.learn(text.decode("utf-8", "surrogateescape"), PEM)
+            self.keys.learn(b"\n".join(filter(re.compile(b"[A-Z0-9]").search, words)).decode("latin-1"), KEY, COUNTED)       # no key consists of small letters only, but most long words do
+            self.keys.learn(b"\n".join(lines).decode("utf-8", "surrogateescape"), CALLED, ADDRESS)
+            self.learned |= fresh
 
     def keyed(self, *trees):
         """Files of these states, open to a reviewer, that have keys inside."""
         self.study(*trees)
-        known = "\n".join(self.keys.found)
-        return {n for tree in trees if known for n in self.visible([n.split(":", 1)[1] for n in self.search(tree, "-l", "-z", "-F", "-f", "-", data=known).split("\0") if n])}
+        count, held, names = len(self.keys.found), self.keys.finder(), set()
+        for tree in trees if count else ():
+            for blob, text in self.texts(sorted(b for b in self.blobs(tree) if self.holding.get(b, (0, 0))[0] != count)):
+                self.holding[blob] = count, held(text)
+            names |= {n for n, (_, _, blob) in self.rows(tree).items() if self.holding.get(blob, (0, 0))[1]}
+        return set(self.visible(sorted(names)))
 
     def open(self, *trees):
         """The same states the way a reviewer may see them: without closed files, without the author's reasons in the instructions, with zeros in place of keys."""
@@ -464,6 +640,7 @@ def covers(pattern, name, exact=False):
 
 
 def plain(pattern):
+    pattern = pattern.replace("\\", "/") if WINDOWS else pattern
     return re.sub(r"/\*\*$", "", pattern.strip(" `").removeprefix("./")).strip("/")
 
 
@@ -471,7 +648,26 @@ def plain(pattern):
 
 def empty():
     """What a run begins with. One that a former version has begun may lack some of it, and an update must not break it: it acts at once in all sessions."""
-    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": []}
+    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": ""}
+
+
+@contextlib.contextmanager
+def alone(lock):
+    if not WINDOWS:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+        return
+    while True:
+        try:
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            break
+        except OSError as error:
+            if error.errno != errno.EDEADLK:                      # this one only means that ten seconds were not enough
+                raise
+    try:
+        yield
+    finally:
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 class Run:
@@ -479,14 +675,13 @@ class Run:
         self.path = Path(path).expanduser().resolve()
         if not (self.path / "run.json").exists():
             fail(f"Нет такого запуска: {path}. Начни с «recheck.py start».")
-        self.data = {**empty(), **read(self.path / "run.json")}
+        self.data, self.name = {**empty(), **read(self.path / "run.json")}, self.path.as_posix()         # a shell of Windows eats "\\"
         self.shadow = Shadow(self)
 
     @contextlib.contextmanager
     def change(self):
         """One writer at a time: in the first round of a critical project two reviewers work side by side."""
-        with (self.project / "lock").open("w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with (self.project / "lock").open("w") as lock, alone(lock):
             self.data = {**empty(), **read(self.path / "run.json")}
             yield self.data
             write(self.path / "run.json", self.data)
@@ -555,7 +750,7 @@ def start(given):
     if not where or not critical:
         project.mkdir(mode=0o700, parents=True, exist_ok=True)
         fail(f"{'В профиле проекта нет строк «Где работает…» и «Критичный: да» или «нет»' if known else 'Нет профиля проекта'}. Составь его по stages/1-review.md, покажи пользователю и запиши "
-             f"в {root}/AGENTS.md, а для чужого или рабочего репозитория в {project}/profile.md. Потом начни снова.")
+             f"в {root.as_posix()}/AGENTS.md, а для чужого или рабочего репозитория в {project.as_posix()}/profile.md. Потом начни снова.")
     critical = critical[1].lower() == "да"
     for old in (project / "runs").glob("*"):                      # an abandoned run may leave gigabytes behind
         if time.time() - old.stat().st_mtime > 7 * 86400:
@@ -586,17 +781,17 @@ def start(given):
     if not changed:
         shutil.rmtree(path)
         fail("Проверять нечего: изменений нет или все они закрыты от проверяющего. Если задача уже в основной ветке, укажи коммит до неё: --base КОММИТ")
-    code = [":(literal)" + n for n in changed if not NOT_CODE.search(n)]
-    text = "\n".join(line[1:] for line in run.shadow.diff("-U0", before, now, "--", *code).splitlines() if line[:1] in "+-") if code else ""
+    code = run.shadow.mix(before, now, [n for n in changed if not NOT_CODE.search(n)])           # not by their names: a command may not be as long as it likes
+    text = "\n".join(line[1:] for line in run.shadow.diff("-U0", before, code).splitlines() if line[:1] in "+-")
     delicate = sorted({" ".join(m[0].lower().split()) for m in DELICATE.finditer(text)})
     size = run.shadow.lines(before, now, both=True)
     reasons = ["критичный проект"] * critical + [f"больше {SMALL} строк"] * (size > SMALL) + ["задето: " + ", ".join(delicate[:6])] * bool(delicate)
     coded = run.data["coded"]
     with run.change() as data:
-        data.update(before=before, first=now, snap=now, size=size, short=not reasons, shown=now, keyed=keyed, coded=coded)
+        data.update(before=before, first=now, snap=now, exact=run.shadow.exact(now), size=size, short=not reasons, shown=now, keyed=keyed, coded=coded)
     run.log(f"начало: {'цикл' if given.loop else 'один раз'}, {size} строк кода, файлов {len(changed)}, путь {'полный' if reasons else 'короткий'}")
 
-    print(f"Запуск: {path}\nИзменение: {size} строк кода. Файлы: {brief(changed)}")
+    print(f"Запуск: {run.name}\nИзменение: {size} строк кода. Файлы: {brief(changed)}")
     print(f"Путь: полный ({'; '.join(reasons)})" if reasons else "Путь: короткий")
     if shut:
         print(f"Есть в изменении, но закрыто от проверяющего: {brief(shut)}")
@@ -621,7 +816,7 @@ def start(given):
     idle = [p for p in hide if not any(covers(p, n) for n in {*everything, *kept, *needed, *ignored})]
     if idle:
         print(f"Эти шаблоны ничего не закрыли, проверь написание: {', '.join(idle)}")
-    print(f"Профиль проекта:\n{known}\n\nДо ревью запиши:\n  {path}/request.md    что просил пользователь, его словами\n  {path}/scenarios.md  что должно работать\nПробные файлы держи в {path}/tmp: finish удалит их сам.")
+    print(f"Профиль проекта:\n{known}\n\nДо ревью запиши:\n  {run.name}/request.md    что просил пользователь, его словами\n  {run.name}/scenarios.md  что должно работать\nПробные файлы держи в {run.name}/tmp: finish удалит их сам.")
 
 
 def sweep(path):
@@ -650,7 +845,7 @@ def prepare(run, name, seen=False):
         fail("В имени копии могут быть только буквы, цифры, «-» и «_».")
     for wanted in ("request.md", "scenarios.md"):
         if not (run.path / wanted).exists() or not (run.path / wanted).read_text(encoding="utf-8").strip():
-            fail(f"Нет файла {run.path}/{wanted}: запиши его до ревью.")
+            fail(f"Нет файла {run.name}/{wanted}: запиши его до ревью.")
     request = (run.path / "request.md").read_text(encoding="utf-8").strip()
     with run.change() as data:
         now = run.shadow.take()
@@ -659,7 +854,7 @@ def prepare(run, name, seen=False):
     if fresh:
         fail(f"{fresh} Посмотри, нет ли там личного, и повтори команду: лишнее закрой (--hide ШАБЛОН), остальное разреши показать (--seen).")
     needed, megabytes = dependencies(run, now)
-    for path in (path for folder in needed for mask in ("*", "bin/*activate*") for path in (Path(data["root"]) / folder).glob(mask) if path.is_file() and not private(path)):
+    for path in (path for folder in needed for mask in ("*", "bin/*activate*", "Scripts/*activate*") for path in (Path(data["root"]) / folder).glob(mask) if path.is_file() and not private(path)):
         run.shadow.keys.learn(path.read_text(encoding="utf-8", errors="surrogateescape"))      # settings of an environment: pip.conf may hold the password of a private index, bin/activate somebody's variables
     with run.change() as data:
         last = [r["tree"] for r in data["reviews"] if r["round"] == run.round - 1]
@@ -673,19 +868,26 @@ def prepare(run, name, seen=False):
         place = run.path / "copies" / name
         remove(place)
         place.mkdir(parents=True)
-        env = {"GIT_CONFIG_GLOBAL": "/dev/null", **{f"GIT_{who}_{what}": "a@a" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}}
+        env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", **{f"GIT_{who}_{what}": "a@a" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}}
         out("git", "init", "-q", cwd=place, env=env)
+        with (place / ".git/config").open("a") as settings:      # the files of the copy look on the disk like those of the project
+            settings.write("[core]\n" + "".join("\t{} = {}\n".format(*row.removeprefix("core.").split(" ", 1)) for row in run.shadow.call("config", "--local", "--get-regexp", r"^core\.(autocrlf|eol|longpaths|symlinks)$", nothing=1).splitlines()))
         (place / ".git/info").mkdir(exist_ok=True)
         (place / ".git/info/exclude").write_text("\n".join([*HEAVY, "vendor", ".reviewer"]) + "\n")
-        for title, tree in states.items():
-            for item in place.iterdir():
-                if item.name != ".git":
-                    shutil.rmtree(item) if item.is_dir() and not item.is_symlink() else item.unlink()
-            run.shadow.export(tree, place)
-            out("git", "add", "-A", "-f", cwd=place, env=env)
-            out("git", "commit", "-q", "--allow-empty", "-m", title, cwd=place, env=env)
-        closed = str(len(run.shadow.files(now)) - len(run.shadow.files(states["after"])))
-    keyed = run.shadow.keyed(before, now) | set(bring(Path(data["root"]), place, needed if megabytes <= COPY_LIMIT_MB else [], data["hide"], run.shadow.keys))
+        run.shadow.call("pack-objects", "-q", "--revs", "--window=0", str(place / ".git/objects/pack/pack"), data="".join(tree + "\n" for tree in states.values()))
+        commit = ""
+        for title, tree in states.items():                        # not over the disk: line ends, rights and links would get lost there, and a change with them
+            commit = out("git", "commit-tree", tree, *(["-p", commit] if commit else []), "-m", title, cwd=place, env=env).strip()
+        out("git", "update-ref", "HEAD", commit, cwd=place, env=env)
+        run.shadow.export(states["after"], place)
+        root, shown = Path(data["root"]), set(run.shadow.files(states["after"]))
+        closed = str(len(run.shadow.files(now)) - len(shown))
+        shown |= {n for n in {*run.shadow.files(states["before"])} - shown if not os.path.lexists(root / n)}          # not one that was only taken out of git: it is private from now on
+    folders = needed if megabytes <= COPY_LIMIT_MB else []
+    keyed = run.shadow.keyed(before, now) | {*bring(root, place, folders, data["hide"], run.shadow.keys, twins(root, data["hide"], shown, *run.shadow.dark(shown, before, now)) if folders else None)}
+    out("git", "read-tree", "HEAD", cwd=place, env=env)
+    out("git", "update-index", "-q", "--refresh", cwd=place, env=env, nothing=1)
+    out("git", "update-index", "--assume-unchanged", "-z", "--stdin", cwd=place, env=env, data=out("git", "ls-files", "-m", "-z", cwd=place, env=env))        # what a filter has unpacked is no change
     if keyed:
         closed += f", скрыты ключи внутри: {listed(sorted(keyed), run.path / 'keys.txt')}"
     for folder in ("tmp", "home"):
@@ -693,6 +895,8 @@ def prepare(run, name, seen=False):
     text = (SKILL / "prompts/review.md").read_text(encoding="utf-8").replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", request)
     if megabytes > COPY_LIMIT_MB:
         text += f"\nЗависимости не скопированы ({megabytes} МБ), поэтому часть тестов может не запуститься: это не ошибка проекта.\n"
+    if WINDOWS:
+        text += "\nПрограммы из `.venv\\Scripts` может не быть, тогда вызывай её модуль: `python -m pytest`." + " Команды bash и другие программы из Git здесь не запускаются, только сам git: тест, которому они нужны, не пройдёт. Это не ошибка проекта." * (name == "codex") + "\n"
     text = run.shadow.keys.cover(text)
     (run.path / f"task-{name}.md").write_text(text, encoding="utf-8")
     return place, text, now, closed
@@ -700,45 +904,153 @@ def prepare(run, name, seen=False):
 
 def dependencies(run, tree):
     """Folders that tests need and git does not know, and how many megabytes they take."""
-    root, data = Path(run.data["root"]), run.data
-    names = " -o ".join(f"-name {d}" for d in [*HEAVY, "vendor"]).split()
-    found = [os.path.relpath(p, root) for p in out("find", str(root), "-maxdepth", "4", "(", *names, ")", "-prune", "-print0", check=False).split("\0") if p]
+    root, data, names = Path(run.data["root"]), run.data, {*HEAVY, "vendor"}
+    found = sorted(n for n, entry in walk(deep(root), lambda n: n.rsplit("/", 1)[-1] not in names and n.count("/") < 3) if entry.name in names)
     files, folders = set(run.shadow.files(tree)), {""}            # what the copy has already; a folder of a nested repository is not in it, so its dependencies are not ours
     for name in files:
         while name := name.rpartition("/")[0]:
             folders.add(name)
-    found = [n for n in found if made(root / n) and (root / n).is_dir() and n not in files | folders and os.path.dirname(n) in folders and not hidden(n, data["hide"])
+    found = [n for n in found if made(root / n) and (root / n).is_dir() and n not in files | folders and n.rpartition("/")[0] in folders and not hidden(n, data["hide"])
              and (data["git"] or ":(literal)" + n in data["scope"])]
-    return found, sum(int(row.split()[0]) for row in out("du", "-smD", *[str(root / n) for n in found], check=False).splitlines()) if found else 0
+    size = 0
+    for _, entry in (row for n in found for row in walk(deep(os.path.realpath(root / n)))):
+        with contextlib.suppress(OSError):
+            size += entry.stat(follow_symlinks=False).st_size
+    return found, size >> 20
 
 
-def bring(root, place, folders, hide, keys):
+def lead(link, new, moved=()):
+    """The same link in another place. A full path into the project becomes the same place in the copy: from there on nothing in the copy leads back."""
+    target, folder, same = os.readlink(link), os.path.isdir(link), os.path.normcase
+    full = target[4:] if target.startswith("\\\\?\\") else target
+    here, there = next(((h, t) for h, t in moved if same(full) == same(h) or same(full).startswith(same(h) + os.sep)), ("", ""))
+    if here or link != new:
+        target, junction = there + full[len(here):], WINDOWS and not os.path.islink(link)
+        os.unlink(link) if link == new else None
+        _winapi.CreateJunction(target, str(new)) if junction else os.symlink(target, new, target_is_directory=folder)
+
+
+def copy(source, target, holds, longest):
+    """Copies a file and says whether a key stands in it. By pieces: a library may take half a gigabyte."""
+    held, rest = False, b""
+    with contextlib.suppress(OSError):                            # nobody can read it, the reviewer cannot either
+        with open(source, "rb") as file, open(target, "wb") as new:
+            while piece := file.read(1 << 24):
+                new.write(piece)
+                held, rest = held or holds(rest + piece), piece[-longest:]            # a key may lie across the border
+        shutil.copystat(source, target)
+    return held
+
+
+def twins(root, hide, shown, closed, ignored):
+    """Among the packages the project itself may lie once more: "pip install ." puts all of it there. Such a file is closed when its source in the project is; one that lies in another place is known by its text.
+    What others have made stays as it is, whatever its name: pip writes down where it has taken a package from, npm and Composer know a package by the name in its manifest."""
+    above = lambda name: [*(name[:m.start()] for m in re.finditer("/", name)), name]            # the folders where it lies, from the top down, and itself
+    last, size = lambda name: name.lower().rpartition("/")[2], lambda path: os.path.getsize(path) if os.path.isfile(path) else 0
+    names, homes, texts = sorted(shown | closed), collections.defaultdict(set), collections.defaultdict(list)
+    for name in names:
+        for part in above(name):
+            homes["python", last(part)].add(part)
+        if kind := {"package.json": "npm", "composer.json": "composer"}.get(last(name)):
+            with contextlib.suppress(OSError, KeyError, TypeError):
+                homes[kind, str(parse((root / name).read_text(encoding="utf-8-sig", errors="replace"))["name"]).lower()].add(name.rpartition("/")[0])
+    for name in [*closed, *(name for name in ignored if not BUILT.search(name))]:
+        texts[last(name), size(deep(root / name))].append(name)
+    seen = {part.lower() for name in shown for part in above(name)}
+    dark = {name.lower() for name in closed} - seen               # where the case of letters means nothing, both may be one file
+
+    def alike(name, path):
+        with contextlib.suppress(OSError):
+            return size(path) > 0 and filecmp.cmp(deep(root / name), path, shallow=False)
+        return False
+
+    @functools.lru_cache(maxsize=None)
+    def strangers(site):
+        """The files that pip has brought here from an index, not from a folder of this computer."""
+        found = set()
+        for info in (Path(site, name) for name in os.listdir(site) if name.endswith(".dist-info")):
+            with contextlib.suppress(OSError, csv.Error):
+                if not (info / "direct_url.json").exists() or b'"file:' not in (info / "direct_url.json").read_bytes():
+                    with (info / "RECORD").open(encoding="utf-8", errors="surrogateescape", newline="") as record:
+                        found |= {row[0] for row in csv.reader(record) if row}
+        return found
+
+    @functools.lru_cache(maxsize=None)
+    def origins(kind, title, package, inner):
+        """The places in the project that this folder of a package may have been made from: those that have most files in common with it. Several packages may share the folder above."""
+        common = {}
+        for home in homes.get((kind, title), ()):
+            start = home + inner
+            near = names[bisect.bisect_left(names, start):bisect.bisect_left(names, start + "0")]          # "0" comes right after "/"
+            common[home] = sum(os.path.exists(package + n[len(home):].replace("/", os.sep)) for n in near if n == start or n.startswith(start + "/"))
+        best = [home for home, count in common.items() if count == max(common.values()) > 0]
+        return best or (origins(kind, title, package, inner.rpartition("/")[0]) if inner else [])
+
+    def shut(name, kind):
+        """Would the reviewer be refused this file of the project?"""
+        first = next((part for part in above(name) if part.lower() not in seen), "")            # a folder of which nothing is shown says it for all that lies in it
+        return hidden(name, hide) or name.lower() in dark or kind == "python" and first != "" and not BUILT.search(name) and os.path.lexists(deep(root / first))
+
+    def twin(name, path):
+        found = PACKAGES.match(name)
+        kind, sources = found.lastgroup if found else "", []
+        if found:
+            inside, rest = name[found.start(kind):], name[found.end():]
+            if kind == "python" and inside in strangers(path[:-len(inside) - 1]):
+                return False
+            sources = [home + rest for home in origins(kind, found[kind].lower(), path[:len(path) - len(rest)], rest.rpartition("/")[0])]
+        open_ = [source for source in sources if source.lower() in seen]
+        if any(shut(source, kind) for source in sources):
+            return not any(alike(source, path) for source in open_)
+        return not open_ and any(alike(one, path) for one in texts.get((last(name), size(path)), ()) if kind == "python" or one in closed)
+    return twin
+
+
+def bring(root, place, folders, hide, keys, twin):
     """Dependencies go into the copy as files, not as links: through a link a test could change the original. Keys stay out here too, and papers that lie next to the packages.
     Patterns of the project close its dumps in packages as well ("*.sql"), but not what packages live by: "data", "data/*" or "*.json"."""
+    masks = [p if re.search("[*?[]", name) else name for p in hide for name in [os.path.basename(p)] if re.search(r"\w.*[.*?[]|[.*?[].*\w", name)]
+    for _, entry in walk(deep(place), lambda n: n != ".git"):
+        if linked(entry):
+            with contextlib.suppress(OSError):
+                lead(entry.path, entry.path, [(str(root), str(place))])
+    holds, longest, copied = keys.finder(), max((len(key.encode("utf-8", "surrogateescape")) for key in keys.found), default=1), []
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        for folder in folders:
+            real, ours = os.path.realpath(root / folder), [p for p in hide if os.path.basename(folder) + "/" in p]
+            source, target = deep(real), deep(place / folder)
+            os.makedirs(target, exist_ok=True)
+            for name, entry in walk(source):
+                own, new, link = f"{folder}/{name}", target + entry.path[len(source):], linked(entry)
+                if os.path.isdir(entry.path) if link else entry.is_dir(follow_symlinks=False):
+                    pass
+                elif secret(own) and entry.name != "cacert.pem" or "/.cache/" in own or "/__pycache__/" in own or twin(own, entry.path) or any(covers(p, own) for p in (ours + masks if {*PERSONAL, "sql"} & {*name.lower().split(".")[1:]} else ours)) or "/" not in name and private(Path(entry.path)):
+                    continue
+                if link:
+                    with contextlib.suppress(OSError):
+                        lead(entry.path, new, [(real, str(place / folder)), (str(root), str(place))])
+                elif entry.is_dir(follow_symlinks=False):
+                    os.makedirs(new, exist_ok=True)
+                elif entry.is_file(follow_symlinks=False):
+                    copied.append((own, pool.submit(copy, entry.path, new, holds, longest)))
+    ways = {way(root): way(place) for way in (str, Path.as_posix, lambda p: str(p).replace("\\", "\\\\"))}             # on Windows one path is written in three ways
+    moves = [(f"(?{'i' * (WINDOWS or MAC)}:{re.escape(old)})(?![\\w.-])", new) for old, new in ways.items()]           # and there, as on a Mac, in letters of any case
     for folder in folders:
-        out("cp", "-a", os.path.realpath(root / folder), str(place / folder), check=False)
-    named = re.sub(r"([*?\[\\])", r"\\\1", str(root))
-    for link in out("find", str(place), "(", "-lname", named, "-o", "-lname", named + "/*", ")", "-print0", check=False).split("\0"):
-        if link:                                                  # a full path into the project: from here on nothing in the copy leads back there
-            target = str(place) + os.readlink(link)[len(str(root)):]
-            os.unlink(link)
-            os.symlink(target, link)
-    for folder in folders:
-        top, ours, masks = str(place / folder), [p for p in hide if os.path.basename(folder) + "/" in p], [p for p in hide if re.search(r"\w.*[.*?[]|[.*?[].*\w", os.path.basename(p))]
-        for here, _, files in os.walk(top):
-            for name in files:
-                path = os.path.join(here, name)
-                own = path[len(str(place)) + 1:]
-                if secret(own) and name != "cacert.pem" or "/.cache/" in own or any(covers(p, own) for p in (ours + masks if {*PERSONAL, "sql"} & {*name.lower().split(".")[1:]} else ours)) or here == top and private(Path(path)):
-                    os.unlink(path)
         if (place / folder / "pyvenv.cfg").exists():              # programs and links in it name the folder of the original project
-            old, new = re.compile(re.escape(str(root).encode()) + rb"(?![\w.-])"), str(place).encode().replace(b"\\", rb"\\")
-            for path in [p for mask in ("bin/*", "lib/python*/site-packages/*.pth", "lib/python*/site-packages/__editable__*") for p in (place / folder).glob(mask)]:
+            for path in [p for mask in ("bin/*", "Scripts/*", "lib/python*/site-packages/*.pth", "lib/python*/site-packages/__editable__*", "Lib/site-packages/*.pth", "Lib/site-packages/__editable__*") for p in (place / folder).glob(mask)]:
                 if path.is_file() and not path.is_symlink() and place / folder in path.resolve().parents and path.stat().st_size < BIG:
-                    text = path.read_bytes()
-                    if b"\0" not in text and old.search(text):
-                        path.write_bytes(old.sub(new, text))
-    held = [n for n in out("grep", "-rlaF", "--null", "-f", "-", "--", *folders, cwd=place, data="\n".join(keys.found), nothing=1, fault="Поиск ключей в зависимостях не получился").split("\0") if n] if folders and keys.found else []
+                    text = was = path.read_bytes().decode("utf-8", "surrogateescape")
+                    launcher = WINDOWS and "\0" in was           # so pip makes programs: a starter, "#!" with the path of Python, an archive with the code
+                    for old, new in moves:
+                        if launcher:
+                            text = re.sub(f'#!"?{old}([^"\r\n]*)"?(?=\r?\nPK\x03\x04)', lambda m: f'#!"{new}{m[1]}"', text)
+                        else:
+                            text = re.sub("(?<=#!)" * ("\0" in was) + old, lambda m: new, text)
+                    if launcher and text == was and any(re.search(old + r'[\\/][^\0\r\n"#]*python\w*\.exe', was) for old, _ in moves):
+                        path.unlink()                             # uv keeps the path in another way: this program would run in the original project
+                    elif text != was:
+                        path.write_bytes(text.encode("utf-8", "surrogateescape"))
+    held = [name for name, done in copied if done.result()]
     for name in held:                                             # a package of our own may hold the same key as the project. Keys of other people are not looked for: they are public
         path = place / name
         path.chmod(path.stat().st_mode | 0o200)
@@ -748,35 +1060,57 @@ def bring(root, place, folders, hide, keys):
 
 # ---------------------------------------------------------------- Codex
 
+def where(name, folders=None):
+    """A program from PATH. On Windows which() of Python before 3.12 looks first of all where we stand, in somebody's code, unless that folder is named itself."""
+    found = shutil.which(name, path=os.pathsep.join([*(os.get_exec_path() if folders is None else folders), *[os.curdir] * WINDOWS]))
+    return found if found and os.path.isabs(found) else None
+
+
+def program():
+    """What starts Codex. On Windows npm puts a script of cmd in its place, and cmd would read our settings in its own way: we start what stands in it."""
+    found = where(CODEX) or CODEX
+    inner = WINDOWS and found.lower().endswith(".cmd") and re.search(r'"%~?dp0%?\\([^"]+\.js)"', Path(found).read_text(encoding="utf-8", errors="replace"))
+    return [where("node") or "node", os.path.normpath(os.path.join(os.path.dirname(found), inner[1]))] if inner else [found]
+
+
+def stop(process, sign=9):
+    """Ends a program and all that it has started: that may go on after the program itself has ended."""
+    with contextlib.suppress(OSError):
+        if not WINDOWS:
+            os.killpg(process.pid, sign)
+        elif process.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(10)
+
+
 def limits():
     """What is left, asked from Codex itself. Costs nothing: the model is not called."""
     try:
-        process = subprocess.Popen([CODEX, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        process = subprocess.Popen([*program(), "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=not WINDOWS)
     except OSError:
         return None
     try:
         for message in ({"id": 1, "method": "initialize", "params": {"clientInfo": {"name": "recheck", "version": "1"}}}, {"method": "initialized"}, {"id": 2, "method": "account/rateLimits/read"}):
             process.stdin.write(json.dumps(message).encode() + b"\n")
         process.stdin.flush()
-        rest, end = b"", time.time() + 25
-        while time.time() < end:
-            if not select.select([process.stdout], [], [], 1)[0]:
-                continue
-            part = os.read(process.stdout.fileno(), 65536)        # not readline: it keeps further lines where select does not see them
-            if not part:
-                return None
-            *lines, rest = (rest + part).split(b"\n")
-            for line in lines:
-                answer = parse(line)
-                if answer.get("id") == 2:
-                    result = answer.get("result") or {}
-                    windows = result.get("rateLimits") or {}
-                    return {"five": windows.get("primary") or {}, "week": windows.get("secondary") or {}, "resets": (result.get("rateLimitResetCredits") or {}).get("availableCount") or 0}
-    except OSError:
+        lines, end = queue.Queue(), time.time() + 25
+
+        def listen():                                             # Windows cannot wait for a pipe in any other way
+            for line in process.stdout:
+                lines.put(line)
+            lines.put(b"")
+        threading.Thread(target=listen, daemon=True).start()
+        while line := lines.get(timeout=max(0, end - time.time())):
+            answer = parse(line)
+            if answer.get("id") == 2:
+                result = answer.get("result") or {}
+                windows = result.get("rateLimits") or {}
+                return {"five": windows.get("primary") or {}, "week": windows.get("secondary") or {}, "resets": (result.get("rateLimitResetCredits") or {}).get("availableCount") or 0}
+    except (OSError, queue.Empty):
         return None
     finally:
-        process.kill()
-        process.wait()
+        stop(process)
     return None
 
 
@@ -787,7 +1121,8 @@ def explain(left):
     for window, title, number in (("five", "пятичасовой", 4), ("week", "недельный", 5)):
         used, reset = left[window].get("usedPercent"), left[window].get("resetsAt")
         if used is not None:
-            parts.append(f"{title} израсходован на {used:g} %" + (f", сброс {datetime.datetime.fromtimestamp(reset):%d.%m в %H:%M}" if reset else ""))
+            when = datetime.datetime.fromtimestamp(reset or 0)    # no other words in the format: on Windows Python before 3.12 breaks on them
+            parts.append(f"{title} израсходован на {used:g} %" + (f", сброс {when:%d.%m} в {when:%H:%M}" if reset else ""))
             code = number if used >= 100 else code
     text = "Codex: " + "; ".join(parts) + "."
     if code:
@@ -800,6 +1135,7 @@ def explain(left):
 
 
 def wait():
+    awake()
     left = limits()
     text, code = explain(left)
     if code == 4:
@@ -811,48 +1147,138 @@ def wait():
     sys.exit(code)
 
 
-def installed(folder):
-    """Is this folder one installed program, like ~/.nvm/versions/node/v20? Not ~/.local, where keys lie as well, and not a project that has a "bin"."""
-    marks = ("lib/node_modules", "lib/python3*", "conda-meta", "lib/ruby", "lib/php", "lib/modules", "pkg/tool", "libexec/pyenv")
-    return folder not in (Path.home(), Path.home() / ".local") and any(any(folder.glob(m)) for m in marks)
+def installed(folder, around):
+    """Is this folder one installed program, like ~/.nvm/versions/node/v20? Not ~/.local, where keys lie as well, not a project that has a "bin", and never a folder in which the home folder or the project lies."""
+    marks = ["lib/node_modules", "lib/python3*", "conda-meta", "lib/ruby", "lib/php", "lib/modules", "pkg/tool", "libexec/pyenv", "libexec/git-core", "codex-resources"]
+    marks += ["cmd/git.exe */libexec/git-core", "node.exe node_modules/npm", "python.exe Lib/os.py", "php.exe ext/php_*.dll", "pwsh.exe pwsh.dll"] * WINDOWS          # there a program lies among its files
+    here = folder.resolve()
+    return here not in around and here != here.parent and any(all(any(folder.glob(part)) for part in mark.split()) for mark in marks)
+
+
+def shelf(folder):
+    """Do only programs lie here, as in ~/.local/bin? PowerShell finds a program by its name only in a folder that it may read."""
+    return os.access(folder, os.R_OK) and all(p.is_file() and (p.suffix.lower() in (".exe", ".cmd", ".bat", ".ps1", ".dll", ".shim") or p.with_suffix(".cmd").is_file()) or p.name == "node_modules" for p in folder.iterdir())
 
 
 def tools(place, root):
     """What may be read outside the copy: the programs themselves when they live in the home folder, and nothing around them. The project does not decide it."""
-    home, allowed = Path.home(), set()
-    path = os.pathsep.join(p for p in os.get_exec_path() if root not in (Path(p).resolve(), *Path(p).resolve().parents))
-    found = [shutil.which(n, path=path) for n in (CODEX, "node", "npm", "pnpm", "yarn", "bun", "deno", "php", "composer", "python3", "uv", "go", "ruby", "java")]      # Codex starts itself again inside its sandbox
-    found += [os.path.realpath(p) for name in (".venv", "venv") for p in [*place.glob(f"{name}/bin/python"), *place.glob(f"*/{name}/bin/python")]]
-    for program in {Path(p) for f in found if f for p in (f, os.path.realpath(f))}:
-        if home in program.parents and not {place, root} & set(program.parents) and program.is_file() and os.access(program, os.X_OK):
-            folder, parts = program.parent.parent, program.parts
-            if "node_modules" in parts:
-                allowed.add(str(Path(*parts[:parts.index("node_modules") + 1])))
-            elif (folder / "pyvenv.cfg").exists():                # an environment may lie right in somebody's project
-                allowed |= {str(folder / n) for n in ("bin", "lib", "pyvenv.cfg")}
-            else:
-                allowed.add(str(folder if installed(folder) else program))
+    open_ = [os.path.realpath(p) for one in MAC_TOOLS for p in glob.glob(one)] if MAC else []        # Java may be linked from anywhere
+    allowed, given = set(open_), [Path(p) for p in SYSTEM + open_]
+    home, folders = Path.home().resolve(), [p for p in os.get_exec_path() if root not in (Path(p).resolve(), *Path(p).resolve().parents)]
+    around = {home, home / ".local", *(p for one in (home, root.resolve(), place.resolve()) for p in one.parents)}
+    found = [where(n, folders) for n in (CODEX, "git", "node", "npm", "pnpm", "yarn", "bun", "deno", "php", "composer", "python3", "python", "uv", "go", "ruby", "java", "pwsh")] + program()[-1:]      # Codex starts itself again inside its sandbox
+    for name in (".venv", "venv"):
+        found += [os.path.realpath(p) for p in [*place.glob(f"{name}/bin/python"), *place.glob(f"*/{name}/bin/python")]]
+        for settings in [*place.glob(f"{name}/pyvenv.cfg"), *place.glob(f"*/{name}/pyvenv.cfg")] if WINDOWS else []:       # there it is no link, but this file says where the real one lies
+            found += [os.path.join(line.partition("=")[2].strip(), "python.exe") for line in settings.read_text(encoding="utf-8", errors="replace").splitlines() if re.match(r"home\s*=", line)]
+    for shim in [s for f in found if f for s in [Path(f).with_suffix(".shim")] if WINDOWS and s.is_file()]:       # scoop puts a starter in place of a program, and writes next to it what it starts
+        allowed.add(str(shim))
+        found += re.findall(r'(?m)^path *= *"?([^"\r\n]+)', shim.read_text(encoding="utf-8", errors="replace"))
+    for one in {Path(p) for f in found if f for p in (f, os.path.realpath(f))}:
+        if {*given, place, root} & set(one.parents) or "WindowsApps" in one.parts or not one.is_file() or not os.access(one, os.X_OK):        # in WindowsApps lie only stand-ins for programs from the shop of Windows
+            continue
+        folder, parts = one.parent.parent, one.parts
+        if "node_modules" in parts:
+            allowed.add(str(Path(*parts[:parts.index("node_modules") + 1])))
+        elif (folder / "pyvenv.cfg").exists():                    # an environment may lie right in somebody's project
+            allowed |= {str(folder / n) for n in (("Scripts", "Lib", "pyvenv.cfg") if WINDOWS else ("bin", "lib", "pyvenv.cfg"))}
+        else:
+            itself = one.parent if WINDOWS and shelf(one.parent) else one
+            allowed |= {str(next((f for f in (folder, one.parent) if installed(f, around)), itself)), *([str(one.parent / "node_modules")] if one.suffix.lower() == ".cmd" and (one.parent / "node_modules").is_dir() else [])}
     return sorted(allowed)
+
+
+def aside(name):
+    """On a Mac mktemp, xcrun and clang do not ask TMPDIR: they take a folder that all programs of the user share. With this variable they get one of their own in it."""
+    own = {"DIRHELPER_USER_DIR_SUFFIX": name}
+    folders = [os.path.realpath(out("getconf", f"DARWIN_USER_{kind}_DIR", env=own, check=False).strip()) for kind in ("TEMP", "CACHE")]
+    return (own, folders) if all(os.path.basename(f) == name for f in folders) else ({}, [])       # never the shared one: it is opened for writing and deleted afterwards
+
+
+def awake():
+    """A Mac or a laptop with Windows goes to sleep in the middle of a review when nobody touches it. Until we are done, it does not."""
+    if WINDOWS:
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)       # "the system is needed", as long as this program runs
+    if MAC:
+        subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def timed(command, text, minutes, **streams):
+    """The program "timeout", which only Linux has: 124 means that the time is over. Codex starts further programs, so all of them have to go, also when somebody stops us."""
+    ends = [one for one in (signal.SIGTERM, getattr(signal, "SIGHUP", None)) if one and signal.getsignal(one) != signal.SIG_IGN]       # with "nohup" a closed window is no reason to stop
+    for one in ends:
+        signal.signal(one, lambda *_: sys.exit(1))
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, start_new_session=not WINDOWS, **streams)
+    try:
+        process.communicate(text.encode("utf-8", "surrogateescape"), timeout=minutes * 60)
+        return process.returncode
+    except subprocess.TimeoutExpired:
+        return 124
+    finally:
+        for one in ends:
+            signal.signal(one, signal.SIG_IGN)                    # nobody breaks this off half way
+        for sign in (15, 9):
+            stop(process, sign)
+        for one in ends:
+            signal.signal(one, signal.SIG_DFL)
+
+
+def leak(options, place):
+    """Windows has three kinds of sandbox, and only the newest one closes all that is closed on Linux and on a Mac. An older Windows does not have it, so before the code is shown we look what a program in it reaches."""
+    said = []
+    for file in (place / ".reviewer/inside.txt", place.parent / "near.txt", None):
+        if file:
+            file.write_text(f"seen: {file.name}")
+        try:
+            done = subprocess.run([*program(), "sandbox", "-P", "recheck", *options, "-C", str(place), "--", *(["cmd", "/d", "/c", "type", str(file)] if file else ["git", "log", "--format=seen: %s"])],
+                                  cwd=place, capture_output=True, stdin=subprocess.DEVNULL, timeout=120)
+            said.append((done.stdout + done.stderr).decode("utf-8", "replace").strip())
+        except subprocess.TimeoutExpired as error:
+            said.append(str(error))
+        finally:
+            file.unlink() if file else None
+    if "seen: near" in said[1] or "seen: inside" not in said[0]:
+        return (f"Песочница Codex в этой Windows {'показывает файлы рядом с копией' if 'seen: near' in said[1] else 'не работает: ' + said[0][-300:]}. "
+                "Нужна Windows 11 со свежими обновлениями: сборка 26100.9278, 26200.9278 или новее. В более старой работай через WSL.")
+    if "seen: after" in said[2]:
+        return ""
+    return f"В песочнице Codex не работает git: {said[2][-300:]}" + (". Копия должна лежать на диске C:. Другую папку для неё задаёт переменная RECHECK_STATE." if "working directory" in said[2] else "")
 
 
 def codex(run, place, text):
     """Codex in its own closed sandbox: it sees the copy and the programs, has no network and gets none of our variables."""
+    place = place.resolve()                                       # on a Mac Codex does not write through a link
     quote = lambda value: json.dumps(str(value), ensure_ascii=False)
     table = lambda rows: "{" + ",".join(f"{k}={v}" for k, v in rows.items()) + "}"
-    own = {"HOME": place / ".reviewer/home", "TMPDIR": place / ".reviewer/tmp", "GIT_CONFIG_GLOBAL": "/dev/null", "LANG": "C.UTF-8"}
-    readable, corepack = tools(place, Path(run.data["root"])), Path.home() / ".cache/node/corepack"
+    home = place / ".reviewer/home"
+    own = {"HOME": home, "TMPDIR": place / ".reviewer/tmp", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": 1, "LANG": "en_US.UTF-8" if MAC else "C.UTF-8"}
+    if WINDOWS:                                                   # without the cache PowerShell looks through all its modules before every command; the copy of an administrator is not his own any more inside the sandbox, and git would not touch it
+        own.update(USERPROFILE=home, APPDATA=home / "AppData/Roaming", PYTHONIOENCODING="utf-8", PSModuleAnalysisCachePath=home / "modules", GIT_CONFIG_COUNT=1, GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0="*")
+        own["APPDATA"].mkdir(parents=True, exist_ok=True)
+    readable, corepack = tools(place, Path(run.data["root"])), Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache") / "node/corepack"
     if corepack.is_dir():                                         # pnpm and yarn keep themselves here
         readable, own = [*readable, corepack], {**own, "COREPACK_HOME": corepack}
-    files = {quote(":minimal"): '"read"', **{quote(p): '"read"' for p in readable}, quote(":workspace_roots"): '{"."="write"}'}
-    settings = {"model_reasoning_effort": quote(EFFORT), "approval_policy": '"never"', "web_search": '"disabled"', "default_permissions": '"recheck"',
-                "permissions.recheck": table({"filesystem": table(files)}), "shell_environment_policy.inherit": '"core"', "shell_environment_policy.set": table({k: quote(v) for k, v in own.items()})}
+    named, spare = aside(f"recheck-{run.path.name}") if MAC else ({}, [])
+    own.update(named)
+    files = {quote(":minimal"): '"read"', **{quote(p): '"read"' for p in readable}, **{quote(p): '"deny"' for p in MAC_CLOSED if MAC}, **{quote(p): '"write"' for p in spare}, quote(":workspace_roots"): '{"."="write"}'}
+    settings = {"model_reasoning_effort": quote(EFFORT), "approval_policy": '"never"', "web_search": '"disabled"', "default_permissions": '"recheck"', "allow_login_shell": "false", "features.shell_snapshot": "false",      # the shell does not depend on what its owner has written into .zshrc
+                "permissions.recheck": table({"filesystem": table(files)}), **({"windows.sandbox": '"mxc"'} if WINDOWS else {}), "shell_environment_policy.inherit": '"core"', "shell_environment_policy.set": table({k: quote(v) for k, v in own.items()})}
     base = run.path / f"codex-{run.round}"
     answer, events, errors = (base.with_name(base.name + end) for end in (".json", ".jsonl", ".err"))
     answer.unlink(missing_ok=True)
-    command = ["timeout", "-k", "10", f"{MINUTES}m", CODEX, "exec", "--json", "--ephemeral", "--ignore-user-config", "--no-subagents", "--skip-git-repo-check", "-m", MODEL, "-C", str(place),
-               *[part for key, value in settings.items() for part in ("-c", f"{key}={value}")], "--output-schema", str(SKILL / "prompts/findings.schema.json"), "-o", str(answer), "-"]
+    options = [part for key, value in settings.items() for part in ("-c", f"{key}={value}")]
+    command = [*program(), "exec", "--json", "--ephemeral", "--ignore-user-config", "--no-subagents", "--skip-git-repo-check", "-m", MODEL, "-C", str(place),
+               *options, "--output-schema", str(SKILL / "prompts/findings.schema.json"), "-o", str(answer), "-"]
     with events.open("w", encoding="utf-8") as stream, errors.open("w", encoding="utf-8") as complaints:
-        code = subprocess.run(command, input=text, stdout=stream, stderr=complaints, text=True).returncode
+        try:
+            if WINDOWS and (trouble := leak(options, place)):
+                return None, 0, trouble
+            code = timed(command, text, MINUTES, stdout=stream, stderr=complaints)
+        except OSError as error:
+            return None, 0, f"Codex не запускается: {error}"
+        finally:
+            for folder in spare:
+                remove(folder)
     commands, broken, trouble = 0, "", f"нет ответа за {MINUTES} минут" if code == 124 else ""
     for line in events.read_text(encoding="utf-8", errors="replace").splitlines():
         event = parse(line)
@@ -880,6 +1306,7 @@ def review(run, seen):
     place, task, tree, closed = prepare(run, "codex", seen)
     print(f"Закрыто от проверяющего файлов: {closed}.", flush=True)
     began = time.time()
+    awake()
     result, commands, trouble = codex(run, place, task)
     remove(place)
     try:
@@ -891,7 +1318,7 @@ def review(run, seen):
         run.log(f"ревью круга {run.round} не состоялось: {trouble[:200]}")
         fail(f"Ревью не состоялось, это не «ошибок нет». Причина: {trouble}\n{left}", code or (4 if "usage limit" in trouble.lower() else 3))
     record(run, tree, f"{MODEL}, {EFFORT}", len(result["findings"]))
-    print(f"Круг {run.round}, проверял {MODEL} ({EFFORT}): {(time.time() - began) / 60:.0f} мин, команд {commands}.\n\n{text}\n\nПолностью: {run.path}/codex-{run.round}.json")
+    print(f"Круг {run.round}, проверял {MODEL} ({EFFORT}): {(time.time() - began) / 60:.0f} мин, команд {commands}.\n\n{text}\n\nПолностью: {run.name}/codex-{run.round}.json")
     remind(run)
 
 
@@ -1024,6 +1451,7 @@ def snap(run, names):
         if not data["git"] and any((root / n).is_dir() for n in names):
             fail("Назови файлы по именам: папку без git целиком показывать нельзя.")
         data["snap"], new = widen(run, data, names)
+        data["exact"] = run.shadow.exact(data["snap"])
         run.shadow.study(data["snap"])
         for review in data["reviews"] if new else []:             # they were there before the fix: the next reviewer has to see only the fix
             review["tree"] = run.shadow.mix(review["tree"], data["snap"], new)
@@ -1041,16 +1469,20 @@ def undo(run, names):
         aside = run.path / "undone" / f"{datetime.datetime.now():%H%M%S-%f}"
         for name in sorted(names):                                # first everything goes aside, folders before what lies in them, then everything comes back
             for part in [*reversed(Path(name).parents)][1:] + [Path(name)]:                   # a folder on the way may have become a file or a link
-                if os.path.lexists(root / part) and (part == Path(name) or (root / part).is_symlink() or not (root / part).is_dir()):
+                if os.path.lexists(root / part) and (part == Path(name) or linked(root / part) or not (root / part).is_dir()):
                     (aside / part).parent.mkdir(parents=True, exist_ok=True)
-                    shutil.move(root / part, aside / part)
+                    if linked(root / part):                       # only the link: what it leads to stays where it is
+                        lead(root / part, aside / part)
+                        os.unlink(root / part)
+                    else:
+                        shutil.move(root / part, aside / part)
         for name in names:
             if name in was:
-                run.shadow.call("restore", "--source", data["snap"], "--worktree", "--", ":(literal)" + name)
+                run.shadow.lay(name, data["exact"] or data["snap"])         # a run of a former version has none
     back, new = ([n for n in names if (n in was) == known] for known in (True, False))
     said = "; ".join([f"возвращено как было: {', '.join(back)}"] * bool(back) + [f"убрано, до исправления этого не было: {', '.join(new)}"] * bool(new))
     run.log(said)
-    print(f"{said[0].upper()}{said[1:]}. То, что лежало на их месте: {aside}")
+    print(f"{said[0].upper()}{said[1:]}. То, что лежало на их месте: {aside.as_posix()}")
 
 
 def status(run):
@@ -1090,7 +1522,7 @@ def main():
     commands.add_parser("limits").add_argument("--wait", action="store_true")
     given = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(errors="surrogateescape")              # names and code that are not UTF-8 are printed as they are
+        stream.reconfigure(encoding="utf-8", errors="surrogateescape")       # names and code that are not UTF-8 are printed as they are
     for name in out("git", "rev-parse", "--local-env-vars").split():
         os.environ.pop(name, None)                                # inside a git hook these point into the project's own .git
 
@@ -1112,7 +1544,7 @@ def main():
         if given.name == "codex":
             fail("Имя codex занято: в этой копии работает сам Codex.")
         place, _, _, closed = prepare(run, given.name, given.seen)
-        print(f"Копия: {place}\nЗадание: {run.path}/task-{given.name}.md\nЗакрыто файлов: {closed}")
+        print(f"Копия: {place.as_posix()}\nЗадание: {run.name}/task-{given.name}.md\nЗакрыто файлов: {closed}")
     elif given.command == "reviewed":
         still_open(run)
         if given.name not in run.data["prepared"]:
@@ -1139,7 +1571,7 @@ def main():
     elif given.command == "finish":
         sweep(run.path)
         run.log("запуск закончен")
-        print(f"Копии и пробные файлы удалены. Журнал: {run.path}/log.md" + (f"\nФайлы, убранные откатом, остались: {run.path}/undone" if (run.path / "undone").exists() else ""))
+        print(f"Копии и пробные файлы удалены. Журнал: {run.name}/log.md" + (f"\nФайлы, убранные откатом, остались: {run.name}/undone" if (run.path / "undone").exists() else ""))
 
 
 if __name__ == "__main__":

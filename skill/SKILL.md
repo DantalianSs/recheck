@@ -13,7 +13,7 @@ argument-hint: "[loop] [что проверить]"
 - Начинается с `loop` — цикл, иначе один раз.
 - Остальное — что проверить и пожелания. Пусто — проверяй то, что сделано в этом разговоре.
 
-`recheck` ниже — это `python3 ${CLAUDE_SKILL_DIR}/scripts/recheck.py`, `<навык>` — `${CLAUDE_SKILL_DIR}`, `RUN` — путь, который напечатал `recheck start`.
+`recheck` ниже — это `python3 "${CLAUDE_SKILL_DIR}/scripts/recheck.py"` (в Windows `python` вместо `python3`), `<навык>` — `${CLAUDE_SKILL_DIR}`, `RUN` — путь, который напечатал `recheck start`.
 
 ## Порядок
 

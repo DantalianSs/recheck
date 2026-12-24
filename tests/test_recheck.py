@@ -1,4 +1,4 @@
-"""Checks of the helper script with a stand-in for Codex: python3 -m unittest discover tests
+"""Checks of the helper script with a stand-in for Codex: python3 -m unittest discover tests, on Windows python -X utf8 -m unittest discover tests
 
 No network, no real Codex, nothing outside temporary folders.
 """
@@ -9,14 +9,19 @@ import os
 import random
 import re
 import shutil
+import signal
 import string
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 from pathlib import Path
+from unittest import mock
 
+WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
+BIN = "Scripts" if WINDOWS else "bin"             # where an environment of Python keeps its programs
 HERE = Path(__file__).resolve().parent
 SCRIPT = HERE.parent / "skill/scripts/recheck.py"
 PROFILE = """# Project
@@ -43,10 +48,27 @@ def script():
     return module
 
 
+def npm(box, name, start):
+    """How npm installs a program on Windows: a script of cmd that starts node with "start"."""
+    inner = box / f"node_modules/{name}/bin/{name}.js"
+    inner.parent.mkdir(parents=True, exist_ok=True)
+    inner.write_text(start, encoding="utf-8")
+    (box / f"{name}.cmd").write_text(f'@ECHO off\nSETLOCAL\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\{name}\\bin\\{name}.js" %*\n')
+    return str(box / f"{name}.cmd")
+
+
+def link(path, target):
+    """Windows links folders by junctions: a real link needs rights that not everybody has."""
+    if WINDOWS and target.is_dir():
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(path), str(target)], check=True, capture_output=True)
+    else:
+        path.symlink_to(target)
+
+
 class Case(unittest.TestCase):
     def setUp(self):
         box = tempfile.TemporaryDirectory(prefix="recheck-test-")
-        self.addCleanup(box.cleanup)
+        self.addCleanup(self.clean, box)
         self.box = Path(box.name).resolve()
         self.root, self.fake = self.box / "work/project", self.box / "fake"
         self.root.mkdir(parents=True)
@@ -54,13 +76,38 @@ class Case(unittest.TestCase):
         self.plan()
         self.env = {**os.environ, "RECHECK_STATE": str(self.box / "state"), "RECHECK_CODEX": str(HERE / "fake_codex.py"), "FAKE_DIR": str(self.fake), "PYTHONDONTWRITEBYTECODE": "1",
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        if WINDOWS:
+            self.env["RECHECK_CODEX"] = npm(self.box / "npm", "codex", f"const p = require('child_process').spawnSync({json.dumps(sys.executable)}, [{json.dumps(self.env['RECHECK_CODEX'])}, ...process.argv.slice(2)], {{stdio: 'inherit'}}); process.exit(p.status);\n")
+
+    def clean(self, box):
+        """Windows does not delete a file while a program that has just been stopped still holds it."""
+        for left in range(50, -1, -1):
+            try:
+                return box.cleanup()
+            except PermissionError:
+                if not WINDOWS or not left:
+                    raise
+                time.sleep(0.2)
+
+    def closed_to_everybody(self, path):
+        """Nobody can read this file until the test ends."""
+        if WINDOWS:
+            import ctypes
+            ctypes.windll.kernel32.CreateFileW.restype = ctypes.c_void_p
+            handle = ctypes.windll.kernel32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)
+            self.addCleanup(ctypes.windll.kernel32.CloseHandle, ctypes.c_void_p(handle))
+        else:
+            path.chmod(0)
+
+    def home(self, path):
+        return {"USERPROFILE" if WINDOWS else "HOME": str(path)}
 
     def plan(self, **what):
         (self.fake / "plan.json").write_text(json.dumps({"five": 1, "week": 7, **what}))
 
     def put(self, name, text="x = 1\n"):
         (self.root / name).parent.mkdir(parents=True, exist_ok=True)
-        (self.root / name).write_text(text)
+        (self.root / name).write_bytes(text.encode("utf-8"))      # line ends as they are: on Windows they would change
 
     def commit(self, *arguments, cwd=None):
         self.git("add", "-A", "-f", cwd=cwd)
@@ -73,7 +120,7 @@ class Case(unittest.TestCase):
             self.put(name, text)
 
     def git(self, *arguments, cwd=None):
-        return subprocess.run(["git", *arguments], cwd=cwd or self.root, env=self.env, check=True, capture_output=True, text=True).stdout
+        return subprocess.run(["git", *arguments], cwd=cwd or self.root, env=self.env, check=True, capture_output=True, text=True, encoding="utf-8").stdout
 
     def project(self, critical="нет", more="", **files):
         """A project on its main branch with one commit."""
@@ -86,8 +133,8 @@ class Case(unittest.TestCase):
         self.git("commit", "-qm", "start")
 
     def call(self, *arguments, code=0, cwd=None):
-        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, errors="surrogateescape", timeout=30)
-        self.assertEqual(done.returncode, code, f"{arguments[0]}: {done.stdout}\n{done.stderr}")
+        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=60 if WINDOWS else 30)
+        self.assertEqual(done.returncode, done.returncode if code is None else code, f"{arguments[0]}: {done.stdout}\n{done.stderr}")
         return done.stdout + done.stderr
 
     def start(self, *arguments, cwd=None):
@@ -108,10 +155,10 @@ class Case(unittest.TestCase):
         """The line of the last start that begins with these words."""
         return next((line for line in self.said.splitlines() if line.startswith(words)), "")
 
-    def tools(self, home, *folders, place="/nowhere"):
+    def tools(self, home, *folders, place="/nowhere", top=None):
         code = f"import importlib.util as u,json,pathlib; s=u.spec_from_file_location('r',{str(SCRIPT)!r}); m=u.module_from_spec(s); s.loader.exec_module(m); print(json.dumps(m.tools(pathlib.Path({str(place)!r}), pathlib.Path({str(home / 'work/mine')!r}))))"
-        done = subprocess.run([sys.executable, "-c", code], env={**self.env, "RECHECK_CODEX": "codex", "HOME": str(home), "PATH": ":".join(str(home / f) for f in folders)}, capture_output=True, text=True)
-        return [p[len(str(home)):] for p in json.loads(done.stdout)]
+        done = subprocess.run([sys.executable, "-c", code], env={**self.env, "RECHECK_CODEX": "codex", **self.home(home), "PATH": os.pathsep.join(str(home / f) for f in folders)}, capture_output=True, text=True)
+        return [p[len(str(top or home)):].replace("\\", "/").replace(".EXE", ".exe").replace(".CMD", ".cmd") for p in json.loads(done.stdout) if p.startswith(str(top or home))]
 
 
 class Boundaries(Case):
@@ -268,9 +315,9 @@ class Boundaries(Case):
 
     def test_home_folder_is_refused(self):
         self.git("init", "-q")
-        (self.box / "link").symlink_to(self.root)
+        link(self.box / "link", self.root)
         for home in (self.root, self.box / "link"):
-            self.env["HOME"] = str(home)
+            self.env.update(self.home(home))
             self.assertIn("домашняя папка", self.call("start", "--files", ".", code=1))
 
 
@@ -315,8 +362,8 @@ class Closed(Case):
                  "terraform.tfvars", "kubeconfig", "x-firebase-adminsdk-1.json", "gcp-key.json", "local.settings.json", "wp-config.php", "password.txt", "app.db3", "state.db-wal", "playwright/.auth/user.json", ".env.template", ".env.dist", "test/cacert.pem", "profile/Cookies", "profile/Cookies-wal", "profile/Login Data", "profile/Login Data For Account-journal", "profile/Web Data-shm",
                   "profile/logins-backup.json", "profile/Safe Browsing Cookies", "profile/Account Web Data", "profile/Local State", "signedInUser.json", "Cookies.binarycookies", "app.db.bak", "bot.session-wal",
                   "server.key.bak", "auth.json.old", "credentials.json.bak", "logins.json.bak", "profile/Local State.bak", "app.sqlite.backup", "app.db.1", "app.db-wal.old", "app.db.2.gz", "app.db~",
-                  ".docker/config.json.bak", "secrets/prod.sql.gz", ".env.example.old"]
-        plain = ["secrets/manager.py", "src/credentials/service.py", "credentials.py", "keyboard.json", ".env.sample", "cookies.py", "cookies-policy.html", "web data.py", "session.py", "sql.db.py", "auth.py.orig", "notes.old", "changelog.1.gz", "libkey.so.1", "storage/framework/state/x.json", "schema.sqlite.sql"]
+                  ".docker/config.json.bak", "secrets/prod.sql.gz", ".env.example.old", "login.keychain-db", "old.keychain", "ios/Secrets.xcconfig", "ios/Secrets-Debug.plist", "ios/app.mobileprovision"]
+        plain = ["secrets/manager.py", "src/credentials/service.py", "credentials.py", "keyboard.json", ".env.sample", "cookies.py", "cookies-policy.html", "web data.py", "session.py", "sql.db.py", "auth.py.orig", "notes.old", "changelog.1.gz", "libkey.so.1", "storage/framework/state/x.json", "schema.sqlite.sql", "ios/Info.plist", "ios/Debug.xcconfig", "keychain.swift"]
         self.project(**{n: "tracked\n" for n in names + plain})
         self.put("new.py")
         self.call("review", self.start())
@@ -394,7 +441,7 @@ class Closed(Case):
         (self.root / "pers/unknown.kind").write_bytes(b"personal \0\1\2")
         self.put("pers/dump.sql", "personal\n" * 200_000)
         self.put("pers/hidden.py", "personal\n")
-        (self.root / "pers/hidden.py").chmod(0)
+        self.closed_to_everybody(self.root / "pers/hidden.py")
         (self.root / "pers/link").symlink_to(self.fake / "plan.json")
         self.put("new.py")
         self.call("review", self.start())
@@ -419,11 +466,11 @@ class Closed(Case):
     def test_links_of_dependencies_never_lead_back_into_the_project(self):
         self.project(**{".gitignore": ".venv\n", "saved/a.js": "a\n", "scripts/run": f"#!{self.root}/.venv/bin/python\n"})
         self.put("saved/.env", "KEY=only copy\n")
-        (self.root / "node_modules").symlink_to(self.root / "saved")
+        (self.root / "node_modules").symlink_to(self.root / "saved", target_is_directory=True)
         self.commit()
         self.git("rm", "-q", "--cached", "saved/.env")
         self.put(".venv/pyvenv.cfg", "home = /usr/bin\n")
-        (self.root / ".venv/bin").symlink_to(self.root / "scripts")
+        link(self.root / ".venv" / BIN, self.root / "scripts")
         self.put("new.py")
         before = sorted(str(p) for p in self.root.rglob("*") if ".git/" not in str(p))
         run = self.start()
@@ -452,6 +499,9 @@ class Closed(Case):
                 self.call("review", self.start("--hide", pattern))
                 self.assertEqual([n for n in names if n not in self.files()], closed)
                 self.assertNotIn("ничего не закрыли", self.said)
+        if WINDOWS:
+            self.call("review", self.start("--hide", "samples\\deep"))
+            self.assertEqual([n for n in names if n not in self.files()], names[3:4])
         self.start("--hide", "ignored", "./nothing/**/*.py")
         self.assertIn("проверь написание: nothing/**/*.py", self.said)
 
@@ -507,28 +557,84 @@ class Closed(Case):
         self.call("close", run, "--scenarios", "1/1", "--fixed", "AGENTS.md::Записи")
         self.assertIn("Круги закончены", self.call("review", run, code=1))      # nothing a reviewer could look at
 
+    def test_a_package_made_from_the_project_is_closed_like_the_project(self):
+        """Every file of it is judged by the place it came from. What others have made stays, whatever its name, and so does what is built: without it nothing starts."""
+        site, built = ".venv/lib/python3.12/site-packages", "_speed.cpython-312-x86_64-linux-gnu.so"
+        self.project(more="- Закрыть от проверяющего: samples, src/app/gone.py, src/keys, src/single.py, config/*.json, packages/core/conf.js, packages/core/private, parts/two/acme/two/conf.py, data\n", **{
+            ".gitignore": ".venv\nnode_modules\n/vendor/*\n!/vendor/.gitkeep\nprivate/\ndist/\n_version.py\n*_pb2.py\n*.so\n*.xlsx\nlocal.*\npackages/**/index.js\nsix.py\n", "src/app/__init__.py": "", "src/app/main.py": "a = 1\n", "src/app/gone.py": "P = 1\n", "src/app/old.py": "o = 1\n",
+            "src/app/taken_out.py": "P = 1\n", "src/app/settings.py": "P = 1\n", "examples/app/settings.py": "s = 1\n", "samples/app/main.py": "m = 1\n", "samples/util/settings.py": "P = 1\n", "samples/util/__init__.py": "", "src/keys/__init__.py": "", "src/keys/settings.py": "P = 1\n",
+            "src/single.py": "s = 1\n", "tools/run.py": "r = 1\n", "samples/run.py": "z = 1\n", "src/app/clients/util/__init__.py": "", **{f"parts/one/acme/one/{name}.py": "" for name in "abc"}, "parts/two/acme/two/a.py": "", "parts/two/acme/two/conf.py": "P = 1\n", "config/README.md": "how\n", "config/production.json": "{}", "packages/core/package.json": '\ufeff{"name": "@acme/core-lib"}', "packages/core/composer.json": '{"name": "acme/core"}', "packages/core/conf.js": "new\n"})
+        for path, text in {"src/app/private/data.py": "P = 1\n", "src/app/local.py": "P = 1\n", "src/app/clients.xlsx": "P\n", "src/app/_version.py": "v = 1\n", "src/app/api_pb2.py": "g = 1\n", f"src/app/{built}": "\0", "packages/core/dist/main.js": "d\n", "packages/core/index.js": "i\n", "packages/core/scan.pdf": "P\n", "scripts/six.py": "own = 1\n"}.items():
+            self.put(path, text)
+        closed = {**{f"{site}/{name}": "P = 0\n" for name in ("app/gone.py", "app/taken_out.py", "app/local.py", "app/clients.xlsx", "app/private/data.py", "app/private/deep/more.py", "keys/__init__.py", "keys/settings.py", "keys/former.py", "single.py", "acme/two/conf.py")},
+                  **{f"{package}/{name}": "old\n" for package in ("node_modules/@acme/core-lib", "vendor/acme/core") for name in ("conf.js", "scan.pdf", "private/former.js")}}
+        theirs = [f"{site}/util/__init__.py", f"{site}/util/settings.py", f"{site}/util/data/zones.txt", f"{site}/six.py"]
+        open_ = {**{f"{site}/{name}": "" for name in ("app/__init__.py", "app/main.py", "app/old.py", "app/former.py", "app/_version.py", "app/api_pb2.py", f"app/{built}", "acme/one/a.py", "acme/one/b.py", "acme/one/c.py", "acme/two/a.py", "util-1.0.dist-info/METADATA")}, **{name: "" for name in theirs},
+                 f"{site}/util-1.0.dist-info/RECORD": "".join(f"{name[len(site) + 1:]},sha256=x,1\r\n" for name in theirs), f"{site}/app-1.0.dist-info/direct_url.json": '{"dir_info": {}, "url": "file:///home/a/project"}', f"{site}/app-1.0.dist-info/RECORD": "app/gone.py,sha256=x,1\r\n",
+                 "node_modules/@acme/core-lib/package.json": '{"name": "@acme/core-lib"}', "node_modules/@acme/core-lib/dist/main.js": "d\n", "node_modules/@acme/core-lib/index.js": "i\n", "node_modules/config/package.json": '{"name": "config"}', "node_modules/config/README.md": "theirs\n",
+                 f"{site}/run.py": "r = 1\n", "vendor/autoload.php": "<?php\n", "vendor/composer/installed.json": "[]", "vendor/acme/core/composer.json": '{"name": "acme/core"}'}
+        for path, text in {**closed, **open_}.items():
+            self.put(path, text)
+        (self.root / ".gitignore").write_text((self.root / ".gitignore").read_text() + "taken_out.py\n")
+        self.git("rm", "-q", "src/app/gone.py", "src/app/old.py")
+        self.git("rm", "-q", "--cached", "src/app/taken_out.py")
+        self.put("new.py")
+        self.call("review", self.start())
+        self.assertEqual([f for f in self.files() if f.startswith((".venv", "node_modules", "vendor"))], sorted(open_))
+
     def test_a_copied_environment_belongs_to_the_copy(self):
         self.project(**{".gitignore": ".venv\n", "src/pkg/__init__.py": "where = __file__\n", "scripts/tool": "original\n"})
         subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(self.root / ".venv")], check=True)
-        site = next((self.root / ".venv/lib").glob("python*/site-packages"))
+        env = self.root / ".venv"
+        site = env / "Lib/site-packages" if WINDOWS else next((env / "lib").glob("python*/site-packages"))
         (site / "pkg.pth").write_text(f"{self.root}/src\n{self.root}-common/src\n")
-        (self.root / ".venv/bin/run").write_text(f"#!{self.root}/.venv/bin/python\nimport pkg; print(pkg.where)\n")
-        (self.root / ".venv/bin/run").chmod(0o755)
+        (env / BIN / "run").write_text(f"#!{env / BIN / 'python'}\nimport pkg; print(pkg.where)\n")
+        (env / BIN / "run").chmod(0o755)
+        for name, line in (("pytest.exe", f"#!{env / BIN / 'python.exe'}"), ("black.exe", f'#!"{env / BIN / "python.exe"}"'), *[("mypy.exe", f"#!{str(self.root).upper()}\\.venv\\Scripts\\python.exe")] * WINDOWS):              # so pip makes programs on Windows, and quotes a path with a space
+            (env / BIN / name).write_bytes(f"MZ\0 {self.root} {line}\r\nPK\3\4".encode())
+        (env / BIN / "ruff.exe").write_bytes(f"MZ\0PK\3\4#!{env / BIN / 'python.exe'}\n# main\0{env / BIN / 'python.exe'}\0".encode())        # and so uv: it cannot be led to another place
         (self.root / "scripts/tool").write_text(f"#!{self.root}/.venv/bin/python\n")
-        (self.root / ".venv/bin/tool").symlink_to(self.root / "scripts/tool")
+        (env / BIN / "tool").symlink_to(self.root / "scripts/tool")
         self.put("new.py")
         run = self.start()
         self.call("prepare", run, "opus")
         place = run / "copies/opus"
-        self.assertEqual(subprocess.run([str(place / ".venv/bin/run")], capture_output=True, text=True).stdout.strip(), str(place / "src/pkg/__init__.py"))
-        self.assertIn(f"{self.root}-common/src", next(place.glob(".venv/lib/python*/site-packages/pkg.pth")).read_text())
+        python = [str(place / ".venv/Scripts/python.exe")] if WINDOWS else []
+        self.assertEqual(subprocess.run([*python, str(place / ".venv" / BIN / "run")], env={**os.environ, "PYTHONIOENCODING": "utf-8"}, capture_output=True, text=True, encoding="utf-8").stdout.strip(), str(place / "src/pkg/__init__.py"))
+        self.assertIn(f"{self.root}-common/src", (place / ".venv" / site.relative_to(env) / "pkg.pth").read_text())
+        for name, quote in (("pytest.exe", '"'), ("black.exe", '"'), ("mypy.exe", '"')) if WINDOWS else (("pytest.exe", ""),):
+            self.assertEqual((place / ".venv" / BIN / name).read_bytes(), f"MZ\0 {self.root} #!{quote}{place / '.venv' / BIN / 'python.exe'}{quote}\r\nPK\3\4".encode())
+        self.assertEqual((place / ".venv" / BIN / "ruff.exe").exists(), not WINDOWS)
         self.assertEqual((self.root / "scripts/tool").read_text(), f"#!{self.root}/.venv/bin/python\n")
-        self.assertEqual(os.readlink(place / ".venv/bin/tool"), str(place / "scripts/tool"))
+        self.assertEqual((place / ".venv" / BIN / "tool").resolve(), place / "scripts/tool")
+
+    def test_a_copy_inside_the_project_has_right_paths(self):
+        self.project(**{".gitignore": ".venv\n.state\n"})
+        self.put(".venv/pyvenv.cfg", "home = /usr/bin\n")
+        self.put(f".venv/{BIN}/run", f"#!{self.root / '.venv' / BIN / 'python'}\n")
+        self.put(".venv/Scripts/pytest.exe", f"MZ\0#!{self.root / '.venv/Scripts/python.exe'}\r\nPK\3\4")
+        self.put("new.py")
+        self.env["RECHECK_STATE"] = str(self.root / ".state")
+        run = self.start()
+        self.call("prepare", run, "opus")
+        self.assertEqual((run / "copies/opus/.venv" / BIN / "run").read_text(), f"#!{run / 'copies/opus/.venv' / BIN / 'python'}\n")
+        self.assertIn(str(run / "copies/opus/.venv/Scripts/python.exe"), (run / "copies/opus/.venv/Scripts/pytest.exe").read_bytes().decode())
+
+    def test_a_closed_file_is_closed_among_the_packages_too(self):
+        """ "pip install ." puts the project there once more, with all that is closed in it and all that git ignores."""
+        self.project(more="- Закрыть от проверяющего: src/app/settings.py, clients.csv, packages/core/conf.js\n", **{".gitignore": ".venv\nnode_modules\nlocal.py\nbuild\n", "src/app/__init__.py": "", "src/app/settings.py": "PASSWORD = 1\n", "src/app/main.py": "a = 1\n", "src/clients.csv": "x\n", "packages/core/conf.js": "p = 1\n", "packages/core/index.js": "i = 1\n"})
+        site = ".venv/lib/python3.12/site-packages"
+        for name, text in {"src/app/local.py": "PASSWORD = 2\n", "build/lib/app/main.py": "a = 1\n", f"{site}/app/settings.py": "PASSWORD = 0\n", f"{site}/app/local.py": "PASSWORD = 2\n", f"{site}/app/__pycache__/settings.cpython-312.pyc": "\0PASSWORD = 0\n", f"{site}/app/main.py": "a = 1\n", f"{site}/app/__init__.py": "",
+                           f"{site}/app/data/clients.csv": "x\n", f"{site}/other/settings.py": "b = 1\n", f"{site}/other/__init__.py": "", "node_modules/@acme/core/conf.js": "p = 1\n", "node_modules/@acme/core/index.js": "i = 1\n", "node_modules/other/conf.js": "q = 1\n"}.items():
+            self.put(name, text)
+        self.put("new.py")
+        self.call("review", self.start())
+        self.assertEqual([f for f in self.files() if f.startswith((".venv", "node_modules"))], [f"{site}/app/__init__.py", f"{site}/app/main.py", f"{site}/other/__init__.py", f"{site}/other/settings.py", "node_modules/@acme/core/index.js", "node_modules/other/conf.js"])
 
     def test_a_link_into_the_project_leads_into_the_copy(self):
         self.project(**{"real/a.txt": "original\n"})
-        (self.root / "link").symlink_to(self.root / "real")
-        (self.root / ".reviewer").symlink_to(self.root)
+        (self.root / "link").symlink_to(self.root / "real", target_is_directory=True)
+        (self.root / ".reviewer").symlink_to(self.root, target_is_directory=True)
         self.commit()
         self.put("new.py")
         run = self.start()
@@ -559,7 +665,7 @@ class Closed(Case):
         store = self.box / "store"
         store.mkdir()
         (store / "lib.js").write_text("original")
-        (self.root / "node_modules").symlink_to(store)
+        link(self.root / "node_modules", store)
         self.put("new.py")
         self.plan(touch="node_modules/lib.js")
         self.call("review", self.start())
@@ -586,6 +692,7 @@ class Closed(Case):
             (home / one).write_text("#!/bin/sh\n")
         (home / name).chmod(0o755)
 
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
     def test_programs_open_only_themselves(self):
         home = self.box / "home"
         self.program(home, ".local/bin/uv", ".local/lib/python3.12/site-packages/x.py")     # ~/.local holds keys as well
@@ -594,6 +701,7 @@ class Closed(Case):
         self.program(home, "bin/php")
         self.assertEqual(self.tools(home, ".local/bin", ".local/share/pnpm", ".nvm/versions/node/v1/bin", "bin"), ["/.local/bin/uv", "/.local/share/pnpm/pnpm", "/.nvm/versions/node/v1", "/bin/php"])
 
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
     def test_an_installed_program_is_open_as_a_whole_and_a_project_is_not(self):
         for name, beside, expected in (("miniconda3/bin/python3", "miniconda3/lib/python3.12/os.py", ["/miniconda3"]), (".pyenv/shims/python3", ".pyenv/libexec/pyenv", ["/.pyenv"]),
                                        ("work/other/bin/node", "work/other/config.py", ["/work/other/bin/node"]),
@@ -603,6 +711,21 @@ class Closed(Case):
                 self.program(home, name, beside)
                 self.assertEqual(self.tools(home, os.path.dirname(name)), expected)
 
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
+    def test_a_folder_with_other_things_is_no_program(self):
+        """Whatever lies in it: the top of the disk has a lib/python3 too."""
+        self.program(self.box, "all/bin/deno", "all/lib/python3.12/os.py", "all/home/.ssh/id")
+        self.assertEqual(self.tools(self.box / "all/home", "../bin", top=self.box), ["/all/bin/deno", "/all/home/../bin/deno"])
+        self.program(self.box, "real/.local/bin/uv", "real/.local/lib/python3.12/site-packages/x.py")
+        self.program(self.box, "real/bin/go", "real/lib/node_modules/x.js")
+        (self.box / "linked").symlink_to(self.box / "real")
+        for home in ("linked", "real"):
+            self.assertEqual({p.split("/", 2)[2] for p in self.tools(self.box / home, "../linked/.local/bin", "../real/bin", top=self.box)} - {"../linked/.local/bin/uv", "../real/bin/go"}, {".local/bin/uv", "bin/go"})
+        self.program(self.box, "opt/deno", "opt/git/libexec/git-core/git-add", "opt/node_modules/npm/index.js")
+        self.program(self.box, "opt/work/bin/bun", "opt/work/lib/node_modules/x.js", "opt/work/mine/.env")
+        self.assertEqual(self.tools(self.box / "opt", ".", "work/bin"), ["/deno", "/work/bin/bun"])
+
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
     def test_the_project_does_not_decide_what_is_open(self):
         home = self.box / "home"
         self.program(home, "work/mine/node_modules/.bin/deno", "work/mine/node_modules/pkg/.env")
@@ -615,6 +738,7 @@ class Closed(Case):
         self.assertEqual(self.tools(home, "work/mine/node_modules/.bin", ".deno/bin"), ["/.deno/bin/deno"])
         self.assertEqual([self.tools(home, place=home / f"copy-{n}") for n in ("dir", "file", "good")], [[], [], ["/work/other"]])
 
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
     def test_codex_itself_is_open(self):                           # it starts itself once more inside the sandbox
         home = self.box / "home"
         self.program(home, ".npm-global/lib/node_modules/@openai/codex/bin/codex.js")
@@ -622,13 +746,74 @@ class Closed(Case):
         (home / ".npm-global/bin/codex").symlink_to("../lib/node_modules/@openai/codex/bin/codex.js")
         self.assertIn("/.npm-global/lib/node_modules", self.tools(home, ".npm-global/bin"))
 
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
+    def test_a_mac_opens_programs_and_not_the_data_of_servers(self):
+        home, brew = self.box / "home", self.box / "homebrew"
+        self.program(brew, "bin/node", "lib/node_modules/npm/index.js", "etc/my.cnf", "var/postgres/data")
+        self.program(self.box, "opt/conda/bin/python3", "opt/conda/lib/python3.12/os.py")      # neither at home nor in Homebrew
+        self.program(self.box, "opt/own/bin/go", "opt/own/notes.txt")
+        self.program(home, ".deno/bin/deno")
+        m, path = script(), ":".join(map(str, (brew / "bin", self.box / "opt/conda/bin", self.box / "opt/own/bin", home / ".deno/bin")))
+        with mock.patch.dict(os.environ, {"HOME": str(home), "PATH": path}), mock.patch.multiple(m, MAC=True, CODEX="codex", MAC_TOOLS=[str(brew / part) for part in ("bin", "lib", "share")]):
+            found = m.tools(Path("/nowhere"), Path("/project"))
+        self.assertEqual(found, sorted(str(p) for p in (brew / "bin", brew / "lib", self.box / "opt/conda", self.box / "opt/own/bin/go", home / ".deno/bin/deno")))
+
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
+    def test_a_mac_closes_the_shared_folder_for_temporary_files(self):
+        self.project()
+        self.put("new.py")
+        run, m, shared = self.start(), script(), self.box / "shared"
+        self.program(self.box, "bin/getconf")
+        for answer, opened in (("$DIRHELPER_USER_DIR_SUFFIX/", True), ("", False)):          # the second one knows nothing of such a variable
+            (self.box / "bin/getconf").write_text(f'#!/bin/sh\nmkdir -p "{shared}/$1/{answer}"; echo "{shared}/$1/{answer}"\n')
+            for kind in ("TEMP", "CACHE"):
+                (shared / f"DARWIN_USER_{kind}_DIR").mkdir(parents=True, exist_ok=True)
+                (shared / f"DARWIN_USER_{kind}_DIR/of-another-program").write_text("x")
+            self.call("prepare", run, "opus")
+            with mock.patch.dict(os.environ, {**self.env, "PATH": f"{self.box / 'bin'}:{os.environ['PATH']}"}), mock.patch.multiple(m, MAC=True, CODEX=self.env["RECHECK_CODEX"]):
+                m.codex(m.Run(run), run / "copies/opus", "task")
+            line, own = " ".join(self.seen()["arguments"]), [f"{shared}/DARWIN_USER_{kind}_DIR/recheck-{run.name}" for kind in ("TEMP", "CACHE")]
+            self.assertIn('"/private/tmp"="deny","/private/var/tmp"="deny",' + "".join(f'"{folder}"="write",' for folder in own if opened) + '":workspace_roots"={"."="write"}', line)
+            self.assertEqual(f'DIRHELPER_USER_DIR_SUFFIX="recheck-{run.name}"' in line, opened)
+            self.assertEqual([p.name for p in sorted(shared.rglob("*")) if not p.name.startswith("DARWIN")], ["of-another-program"] * 2)
+
+    @unittest.skipUnless(WINDOWS, "programs lie in other places there")
+    def test_windows_opens_programs_and_nothing_around_them(self):
+        home, local = self.box / "home", "AppData/Local/Programs/Python"
+        self.program(home, f"{local}/Python312/python.exe", f"{local}/Python312/Lib/os.py")
+        self.program(home, "AppData/Roaming/nvm/v22/node.exe", "AppData/Roaming/nvm/v22/node_modules/npm/index.js", "AppData/Roaming/nvm/settings.txt")
+        self.program(home, "AppData/Roaming/npm/pnpm.cmd", "AppData/Roaming/npm/node_modules/pnpm/bin/pnpm.cjs", "AppData/Roaming/npm/.npmrc")
+        self.program(home, "AppData/Local/Microsoft/WindowsApps/php.exe")
+        self.program(home, ".deno/bin/deno.exe", ".deno/token")
+        self.program(home, "work/mine/tools/go.exe")
+        self.program(home, "scoop/shims/git.exe", "scoop/shims/other.txt", "scoop/apps/git/2.5/cmd/git.exe", "scoop/apps/git/2.5/mingw64/libexec/git-core/git-add.exe", "scoop/persist/token")
+        (home / "scoop/shims/git.shim").write_text(f'path = "{home / "scoop/apps/git/2.5/cmd/git.exe"}"\nargs = \n')
+        link(home / "nodejs", home / "AppData/Roaming/nvm/v22")
+        npm(home / "npm", "codex", "")
+        self.assertEqual(self.tools(home, f"{local}/Python312", "nodejs", "AppData/Roaming/npm", "AppData/Local/Microsoft/WindowsApps", ".deno/bin", "npm", "work/mine/tools", "scoop/shims"),
+                         sorted([f"/{local}/Python312", "/AppData/Roaming/nvm/v22", "/nodejs", "/AppData/Roaming/npm/node_modules", "/AppData/Roaming/npm/pnpm.cmd", "/.deno/bin", "/npm", "/npm/node_modules", "/scoop/apps/git/2.5", "/scoop/shims/git.exe", "/scoop/shims/git.shim"]))
+        for name in (".venv", "back/venv"):                       # there an environment names its Python in a file
+            self.program(home, f"copy/{name}/Scripts/python.exe")
+            (home / f"copy/{name}/pyvenv.cfg").write_text(f"home = {home / local / 'Python312'}\nversion = 3.12\n")
+        self.assertEqual(self.tools(home, ".deno/bin", place=home / "copy"), sorted([f"/{local}/Python312", "/.deno/bin"]))
+
+    @unittest.skipUnless(WINDOWS, "only Windows has several sandboxes")
+    def test_a_sandbox_that_shows_too_much_gets_no_code(self):
+        self.project()
+        self.put("new.py")
+        run = self.start()
+        for plan, word in (({"sandbox": "open"}, "показывает файлы рядом с копией"), ({"sandbox": "native MXC is unavailable on this executor"}, "MXC is unavailable"), ({"git": "Unable to read current working directory"}, "на диске C:")):
+            self.plan(**plan)
+            self.assertIn(word, self.call("review", run, code=3))
+        self.assertEqual(list(self.fake.glob("seen-*")), [])
+
     def test_codex_is_started_closed(self):
         self.project()
         self.put("new.py")
         self.call("review", self.start())
         line = " ".join(self.seen()["arguments"])
         for part in ("-m gpt-6.3-astra", 'model_reasoning_effort="high"', "--ephemeral", "--ignore-user-config", 'approval_policy="never"', 'web_search="disabled"', 'default_permissions="recheck"',
-                     '":minimal"="read"', '":workspace_roots"={"."="write"}', 'shell_environment_policy.inherit="core"'):
+                     '":minimal"="read"', '":workspace_roots"={"."="write"}', 'shell_environment_policy.inherit="core"', "allow_login_shell=false", "features.shell_snapshot=false", *(['windows.sandbox="mxc"'] if WINDOWS else [])):
             self.assertIn(part, line)
         self.assertNotIn("danger", line)
         self.assertNotIn(".ssh", line)
@@ -856,7 +1041,7 @@ class Keys(Case):
         self.assertIn("old.py", said.split("ключи внутри")[1].split("Ревью не состоялось")[0])      # said before the code has gone, not after a good answer
         place, shown = self.copy(run, "app.py", ".venv/lib/python3.12/site-packages/own/config.py")
         self.assertFalse([one for one in (key, other) if one[-9:] in shown])
-        self.assertEqual((place / ".venv/lib/python3.12/site-packages/own/config.py").stat().st_mode & 0o555, 0o555)
+        self.assertEqual((place / ".venv/lib/python3.12/site-packages/own/config.py").stat().st_mode & 0o555, 0o444 if WINDOWS else 0o555)
         for n in range(13):
             self.put(f".venv/lib/python3.12/site-packages/own/part{n}.py", f"K = '{key}'\n")
         self.assertIn("keys.txt", self.call("review", run, "--seen", code=3))
@@ -928,11 +1113,34 @@ class Keys(Case):
             keys.learn(path.read_text(encoding="utf-8"))
         self.assertEqual(list(keys.found), [])
 
+    def test_a_key_that_lies_across_two_pieces_of_a_file_is_found(self):
+        self.project(**{".gitignore": "node_modules\n"})
+        key = drawn("", 70_000)
+        self.put("new.py", f'api_key = "{key}"\n')
+        self.put("node_modules/pkg/data.bin", "\0" * (2 ** 24 - 69_990) + key)
+        run = self.start()
+        self.call("prepare", run, "opus")
+        self.assertFalse(key.encode() in (run / "copies/opus/node_modules/pkg/data.bin").read_bytes())
+
+    def test_thousands_of_keys_are_found_like_one(self):
+        m = script()
+        few, many = m.Keys(), m.Keys()
+        words = [drawn("", length) for length in (16, 17, 24, 40, 64) for _ in range(40)] + ["S3cret!", "короткий" + "1", "a b" * 6, "pa$$" + "word" * 5, drawn("x-", 20) + "="]
+        for number, word in enumerate(words):
+            many.found[word] = (False, -len(word), number + 1)
+        texts = [f"{a}{word}{b}" for word in words for a, b in (("", ""), ("x", "y"), ("TOKEN=", ";"), ("\n" * 3, " "), ("a" * 50, "b" * 50))] + [word[:-1] for word in words] + [word[1:] for word in words] + ["", "a" * 100, "nothing here"]
+        for number, text in enumerate(texts):
+            self.assertEqual(many.finder()(text.encode()) if number < 3 else holds(text.encode()), any(word in text for word in words), text)
+            holds = many.finder() if number < 3 else holds
+        few.found = {word: many.found[word] for word in words[:3]}
+        self.assertEqual([few.finder()(text.encode()) for text in texts[:60]], [any(word in text for word in words[:3]) for text in texts[:60]])
+
     def test_no_text_makes_the_search_hang(self):
         self.project(**{"words.txt": "key" * 150_000 + "=", "rows.json": "[" + '{"key":"a","value":1},' * 60_000 + "]\n", "pairs.txt": "key=" * 100_000 + "?\n" + "key=aaaaaaaaaaaaaaaa&" * 20_000 + "?\n", "begins.txt": ("-----BEGIN " + "PRIVATE KEY-----\n") * 5000 + "Name: a: B: c: D: e\n" * 5000, "urls.txt": "".join(f"db://a:{word * 60}!@\n" for word in ("пароль", "my", "password", "x", "__"))})
         self.put("new.py")
         self.start()                                              # "call" gives every command half a minute
 
+    @unittest.skipIf(WINDOWS, "there a script cannot stand in for git")
     def test_a_failed_search_for_keys_is_not_silent(self):
         self.project()
         self.put("new.py")
@@ -940,7 +1148,7 @@ class Keys(Case):
         folder.mkdir()
         self.env["PATH"], real = f"{folder}:{self.env['PATH']}", shutil.which("git")
         for end in ("exit 128", "kill -KILL $$"):
-            (folder / "git").write_text(f"#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = grep ] && {end}; done\nexec {real} \"$@\"\n")
+            (folder / "git").write_text(f"#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = cat-file ] && {end}; done\nexec {real} \"$@\"\n")
             (folder / "git").chmod(0o755)
             self.assertIn("Поиск ключей", self.call("start", code=1))
 
@@ -958,6 +1166,80 @@ class Safe(Case):
         self.call("snap", run)
         self.call("diff", run)
         self.assertEqual(state(), before)
+
+    def test_a_setting_of_git_may_have_no_value(self):
+        self.project()
+        with (self.root / ".git/config").open("a") as settings:
+            settings.write("[core]\n\tignorecase\n\tautocrlf\n\tprecomposeunicode\n")
+        self.put("app.py", "x = 2\r\n")
+        run = self.start()
+        self.assertIn("app.py", self.line("Изменение"))
+        (self.box / "gitconfig").write_text("[core]\n\tlongpaths\n\tautocrlf\n")
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.box / "gitconfig")
+        self.call("prepare", run, "opus")
+
+    def test_the_copy_shows_the_change_as_git_does(self):
+        """Line ends, the right to be started, a link in place of a file, another commit of a nested repository: all this gets lost on the way over the disk."""
+        self.project(**{"ends.py": "a\r\n", "run.sh": "#!/bin/sh\n", "link": "app.py", "same.txt": "x\n", ".gitattributes": "*.txt text eol=crlf\n"})
+        self.git("config", "core.autocrlf", "true")
+        self.git("config", "core.filemode", "false")
+        self.put("ends.py", "a\n")
+        self.git("add", "--renormalize", "ends.py")
+        self.git("init", "-q", "nested")
+        self.put("nested/b.js")
+        self.commit(cwd=self.root / "nested")
+        self.git("-c", "advice.addEmbeddedRepo=false", "add", "nested")
+        self.git("update-index", "--add", "--chmod=+x", "run.sh", "--cacheinfo", f"120000,{self.git('rev-parse', 'HEAD:link').strip()},link")
+        self.git("commit", "-qm", "nothing but this")
+        self.git("checkout", "-q", "--", "link")
+        run = self.start("--base", "HEAD~1")
+        self.call("prepare", run, "opus")
+        place = run / "copies/opus"
+        self.assertEqual(self.git("diff", "--raw", "--no-abbrev", "HEAD~1", "HEAD", cwd=place), self.git("diff", "--raw", "--no-abbrev", "HEAD~1", "HEAD"))
+        self.assertEqual(self.git("status", "--porcelain", cwd=place), "")
+        self.assertEqual((place / "same.txt").read_bytes(), b"x\r\n")
+
+    def test_files_that_a_filter_unpacks_are_no_change(self):
+        """Git LFS keeps a note in git and the file itself on the disk. The reviewer gets the file, and git says nothing about it."""
+        (self.box / "gitconfig").write_text("[filter \"big\"]\n\tclean = tr a-z A-Z\n\tsmudge = tr A-Z a-z\n")
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.box / "gitconfig")
+        self.project(**{".gitattributes": "*.big filter=big\n", "model.big": "weights\n"})
+        self.put("new.py")
+        run = self.start()
+        self.call("prepare", run, "opus")
+        self.env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        self.assertEqual(((run / "copies/opus/model.big").read_text(), self.git("status", "--porcelain", cwd=run / "copies/opus")), ("weights\n", ""))
+
+    def test_undo_returns_every_byte(self):
+        """git itself would give a text back with the line ends from its settings."""
+        (self.box / "gitconfig").write_text("[filter \"strip\"]\n\tclean = sed s/=.*/=/\n\tsmudge = cat\n[filter \"lfs\"]\n\tclean = tr a-z A-Z\n\tsmudge = tr A-Z a-z\n")
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.box / "gitconfig")
+        self.project(**{"gone.py": "g = 1\n", ".gitattributes": "*.txt text eol=crlf\n*.ini filter=strip\n*.big filter=lfs -text\n"})
+        self.git("update-index", "--skip-worktree", "gone.py")
+        (self.root / "gone.py").unlink()
+        texts = {"run.sh": "#!/bin/sh\necho\n", "run.bat": "a\r\nb\r\n", "mixed.py": "a\r\nb\n", "new/note.txt": "a\nb\n", "local.ini": "port=1\n", "new/model.big": "weights\n", **({} if WINDOWS else {'"q".py': "q\n", "two\nlines.py": "t\n"})}
+        for value in ("true", "input", "false"):
+            self.git("config", "core.autocrlf", value)
+            self.git("config", "core.filemode", "false")
+            for name, text in texts.items():
+                self.put(name, text)
+            (self.root / "run.sh").chmod(0o755)
+            run = self.start()
+            self.call("snap", run)
+            for name in texts:
+                self.put(name, "broken\n")
+            (self.root / "run.sh").chmod(0o644)
+            self.call("undo", run, *texts)
+            self.assertEqual({name: (self.root / name).read_bytes().decode() for name in texts}, texts, value)
+            self.assertTrue(os.access(self.root / "run.sh", os.X_OK) or WINDOWS)
+
+    def test_a_change_of_many_files(self):
+        """The names of all these files are longer than a command may be on Windows."""
+        self.project()
+        for number in range(500):
+            self.put(f"packages/component-number-{number:03}/src/features/formatter/format.ts", f"export const a = {number}\n")
+        self.start()
+        self.assertIn("500 строк кода", self.line("Изменение"))
 
     def test_undo_returns_files_and_never_deletes_the_unknown(self):
         self.project(**{".gitignore": "local.py\n", "имя с [1] пробелом.py": "a = 1\n", "gone.py": "b = 1\n"})
@@ -1014,10 +1296,10 @@ class Safe(Case):
             path.unlink() if path.is_file() else path.rmdir()
         (self.box / "outside").mkdir()
         (self.box / "outside/a.py").write_text("of another project\n")
-        (self.root / "src").symlink_to(self.box / "outside")
+        link(self.root / "src", self.box / "outside")
         self.call("undo", run, "src/a.py")
         self.assertEqual(((self.root / "src/a.py").read_text(), (self.box / "outside/a.py").read_text()), ("a = 1\n", "of another project\n"))
-        self.assertIn(f"{run}/undone", self.call("finish", run))
+        self.assertIn(f"{run.as_posix()}/undone", self.call("finish", run))
         self.assertEqual(kept("local.txt"), ["only copy\n"])
 
     def test_undo_means_the_file_of_this_folder(self):
@@ -1108,13 +1390,13 @@ class Safe(Case):
 
     def test_texts_and_names_that_are_not_utf_8(self):
         self.project()
-        odd = os.fsencode(self.root) + b"/\xef\xf0\xe8.php"
-        Path(os.fsdecode(odd)).write_bytes("// привет\n".encode("cp1251"))
+        odd = self.root / (unicodedata.normalize("NFD", "йод.php") if MAC or WINDOWS else os.fsdecode(b"\xef\xf0\xe8.php"))      # only Linux has such names, others have letters made of two signs
+        odd.write_bytes("// привет\n".encode("cp1251"))
         run = self.start("--loop")
         self.call("review", run)
         self.call("snap", run)
-        Path(os.fsdecode(odd)).write_bytes("// пока\n".encode("cp1251"))
-        for command in (("diff", run), ("close", run, "--scenarios", "1/1", "--fixed", os.fsdecode(odd) + "::x"), ("review", run), ("status", run)):
+        odd.write_bytes("// пока\n".encode("cp1251"))
+        for command in (("diff", run), ("close", run, "--scenarios", "1/1", "--fixed", f"{odd}::x"), ("review", run), ("status", run)):
             self.call(*command)
 
     def test_an_unreadable_change_is_not_a_clean_one(self):
@@ -1123,7 +1405,7 @@ class Safe(Case):
         run = self.start("--loop")
         self.call("review", run)
         self.put("config.py", "old = 2\n")
-        (self.root / "config.py").chmod(0)
+        self.closed_to_everybody(self.root / "config.py")
         self.assertIn("Снимок кода не получился", self.call("close", run, "--scenarios", "1/1", code=1))
 
     def test_a_folder_nobody_can_write_to_does_not_stay(self):
@@ -1134,7 +1416,8 @@ class Safe(Case):
             self.call("prepare", run, name)
             (run / f"copies/{name}/closed").mkdir()
             (run / f"copies/{name}/closed/a").write_text("a")
-            (run / f"copies/{name}/closed").chmod(0o555)
+            for path in (run / f"copies/{name}/closed/a", run / f"copies/{name}/closed"):
+                path.chmod(0o555)
         self.call("prepare", run, "opus")
         self.call("finish", run)
         self.assertFalse((run / "copies").exists())
@@ -1154,9 +1437,13 @@ class Safe(Case):
         self.put("app.py", "y = 1\n")
         self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y")
         former = json.loads((run / "run.json").read_text())
-        for name in ("paths", "attempts", "tried", "prepared", "coded", "shown", "asked"):
+        for name in ("paths", "attempts", "tried", "prepared", "coded", "shown", "asked", "keyed", "named", "studied", "exact"):
             del former[name]
+        for name in ("autocrlf", "eol", "ignorecase", "longpaths", "precomposeunicode", "symlinks"):
+            subprocess.run(["git", "--git-dir", str(run / "shadow.git"), "config", "--unset-all", f"core.{name}"], env=self.env)
         (run / "run.json").write_text(json.dumps({**former, "rounds": [{"fixed": ["app.py::y"], "scenarios": "1/1", "verdict": "ЕЩЁ КРУГ"}]}))
+        self.call("prepare", run, "opus", code=1)                  # it does not remember which files it has named
+        self.call("prepare", run, "opus", "--seen")
         self.call("undo", run, "app.py")
         self.assertIn("return sum(a)", (self.root / "app.py").read_text())
         self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
@@ -1167,8 +1454,7 @@ class Safe(Case):
         run = self.start()
         self.call("prepare", run, "judge")
         self.call("finish", run)
-        self.assertFalse((run / "copies").exists() or (run / "shadow.git").exists() or (run / "tmp").exists())
-        self.assertTrue((run / "log.md").exists())
+        self.assertEqual(sorted(p.name for p in run.iterdir()), ["log.md", "request.md", "run.json", "scenarios.md", "task-judge.md"])
 
 
 class Rounds(Case):
@@ -1484,6 +1770,56 @@ class Limits(Case):
         said = self.call("limits", "--wait")
         self.assertIn("израсходован на 0 %", said)
 
+    def test_what_takes_too_long_goes_with_all_it_has_started(self):
+        m, python, began = script(), [sys.executable, "-c"], time.time()
+        beat = "import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\nwhile True: open('beat', 'a').write('x'); time.sleep(0.1)"
+        self.assertEqual(m.timed([*python, f"import subprocess, sys; subprocess.run([sys.executable, '-c', {beat!r}])"], "", 0.05, cwd=self.box), 124)
+        self.assertLess(time.time() - began, 20)
+        last = (self.box / "beat").stat().st_size
+        time.sleep(0.5)
+        self.assertEqual((self.box / "beat").stat().st_size, last)
+        self.assertEqual(m.timed([*python, "import sys; open('got', 'wb').write(sys.stdin.buffer.read()); sys.exit(7)"], "ёж", 1, cwd=self.box), 7)
+        self.assertEqual((self.box / "got").read_text(encoding="utf-8"), "ёж")
+
+    @unittest.skipIf(WINDOWS, "a program is ended there without a word")
+    def test_a_review_that_is_stopped_takes_codex_along(self):
+        run = self.ready()
+        for sent, ignored, sleep in ((signal.SIGTERM, None, 60), (signal.SIGHUP, None, 60), (signal.SIGHUP, signal.SIGHUP, 2)):        # the last one was started with "nohup"
+            with self.subTest(sent=sent, ignored=ignored):
+                self.plan(sleep=sleep)
+                shown = len(list(self.fake.glob("seen-*")))
+                process = subprocess.Popen([sys.executable, str(SCRIPT), "review", str(run)], cwd=self.root, env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=lambda: ignored and signal.signal(ignored, signal.SIG_IGN))
+                while len(list(self.fake.glob("seen-*"))) == shown:
+                    time.sleep(0.05)
+                time.sleep(0.1)
+                process.send_signal(sent)
+                self.assertEqual(process.wait(20) == 0, bool(ignored))
+                self.assertRaises(ProcessLookupError, os.kill, self.seen()["pid"], 0)
+
+    def test_programs_are_not_taken_from_the_project(self):
+        """There lies somebody's code. Windows looks first where we stand, and a relative path in PATH means the same."""
+        self.project()
+        self.put("new.py")
+        mark, good = self.box / "started", self.box / "npm"
+        for folder in (self.root, self.root / "node_modules/.bin"):
+            folder.mkdir(parents=True, exist_ok=True)
+            for name in ("codex", "git", "node"):
+                (folder / name).write_text(f"#!/bin/sh\necho > '{mark}'\n")
+                (folder / name).chmod(0o755)
+                (folder / f"{name}.cmd").write_text(f"@echo x> \"{mark}\"\n")
+                if WINDOWS:
+                    shutil.copy(r"C:\Windows\System32\whoami.exe", folder / f"{name}.exe")
+        self.env["PATH"] = os.pathsep.join(["", ".", "node_modules/.bin", str(good), os.environ["PATH"]])
+        self.env["RECHECK_CODEX"] = "codex"
+        if not WINDOWS:                                           # there a stand-in lies in this folder already
+            good.mkdir()
+            (good / "codex").symlink_to(HERE / "fake_codex.py")
+        self.assertIn("израсходован на 1 %", self.call("limits"))
+        self.start("--files", "new.py")
+        self.env["PATH"] = "node_modules/.bin"
+        self.call("start", code=None)
+        self.assertFalse(mark.exists())
+
     def test_a_review_that_did_not_happen_is_not_a_clean_one(self):
         run = self.ready()
         for plan, code, word in (({"error": "stream disconnected"}, 3, "stream disconnected"), ({"error": "You've hit your usage limit"}, 4, "usage limit"), ({"commands": 0}, 3, "не открыв ни одного файла")):
@@ -1491,6 +1827,7 @@ class Limits(Case):
             self.assertIn(word, self.call("review", run, code=code))
         self.plan(exit=1, output="bwrap: execvp codex: No such file or directory")
         self.assertIn("bwrap: execvp codex", self.call("review", run, code=3))
+        self.assertIn("Codex не запускается", mock.patch.dict(self.env, {"RECHECK_CODEX": str(self.box / "none")})(self.call)("review", run, code=3))
         for odd in ([{}], {}, "none"):
             self.plan(findings=odd)
             self.call("review", run, code=3)
