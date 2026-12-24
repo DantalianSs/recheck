@@ -1519,8 +1519,8 @@ def main():
     p = commands.add_parser("start")
     p.add_argument("--loop", action="store_true")
     p.add_argument("--base")
-    p.add_argument("--paths", nargs="+")
-    p.add_argument("--files", nargs="+")
+    p.add_argument("--paths", nargs="+", action="extend")
+    p.add_argument("--files", nargs="+", action="extend")
     p.add_argument("--hide", nargs="+", action="extend", default=[])
     p = {name: commands.add_parser(name) for name in ("review", "prepare", "reviewed", "snap", "undo", "reject", "cause", "diff", "close", "status", "finish")}
     for one in p.values():
@@ -1537,7 +1537,7 @@ def main():
         for word in wanted:
             p[name].add_argument("--" + word, required=True)
     p["close"].add_argument("--scenarios", required=True)
-    p["close"].add_argument("--fixed", nargs="+", default=[])
+    p["close"].add_argument("--fixed", nargs="+", action="extend", default=[])
     commands.add_parser("limits").add_argument("--wait", action="store_true")
     given = parser.parse_args()
     for stream in (sys.stdout, sys.stderr):

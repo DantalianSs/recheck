@@ -185,6 +185,18 @@ class Boundaries(Case):
         self.call("review", self.start("--base", "HEAD~1"))
         self.assertIn("+changed = 1", self.seen()["diff"])
 
+    def test_files_may_be_named_in_two_goes(self):
+        """A name that gets lost here would go unchecked without a word."""
+        names = ["a.py", "b.py", "c.py"]
+        self.project(**{name: "1\n" for name in names})
+        for name in names:
+            self.put(name, "2\n")
+        for option in ("--paths", "--files"):
+            with self.subTest(option):
+                run = self.start(option, "a.py", option, "b.py")
+                self.call("prepare", run, "opus")
+                self.assertEqual(self.git("diff", "--name-only", "HEAD~1", "HEAD", cwd=run / "copies/opus").split(), names[:2])
+
     def test_other_edits_in_the_same_folder_are_not_shown_as_ours(self):
         self.project(**{"other/keep.py": "old = 1\n", "other/gone.py": "bye = 1\n"})
         self.put("mine/a.py", "mine = 1\n")
@@ -1706,6 +1718,16 @@ class Rounds(Case):
         said = self.call("close", run, "--scenarios", "1/1")       # one was taken back, the other is out of our sight
         self.assertIn("никто не смотрел", said)
         self.assertEqual(json.loads((run / "run.json").read_text())["rounds"][0]["fixed"], [".env::KEY"])
+
+    def test_fixed_places_may_be_named_in_two_goes(self):
+        self.project(**{"b.py": "1\n"})
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.put("app.py", "x = 2\n")
+        self.put("b.py", "2\n")
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total", "--fixed", "b.py::b")
+        self.assertEqual(json.loads((run / "run.json").read_text())["rounds"][0]["fixed"], ["app.py::total", "b.py::b"])
 
     def test_hidden_fixes_do_not_escape_the_limits(self):
         self.project(**{"auth.json": "{}\n"})
