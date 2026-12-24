@@ -378,6 +378,7 @@ class Closed(Case):
         for names in (["docs/records"], [".env"], ["docs/records/T-1.md", ".env"], ["docs/records/T-1.md", "--hide", "docs/records"]):
             with self.subTest(names=names):                       # a folder, a secret, what the owner has closed
                 self.assertIn("Открыть нельзя", self.call("start", "--open", *names, code=1))
+                self.assertEqual(list((self.box / "state").glob("*/runs/*")), [])         # what has been begun is gone: on Windows the files of git are read-only
         self.assertIn("Нет в проекте", self.call("start", "--open", "docs/records/T-2.md", code=1))
         self.put("README.md", "how it works\n")
         self.start("--paths", "README.md", "--open", "docs/records/T-1.md")
@@ -1784,7 +1785,8 @@ class Rounds(Case):
         self.put("new.py")
         self.call("finish", self.start())                         # nobody has looked yet, so nothing is promised
         run = self.start()
-        self.call("review", run)
+        self.call("prepare", run, "opus")                         # not Codex: on Windows a program that has just been stopped still holds the folder
+        self.call("reviewed", run, "opus", "--findings", 0)
         shutil.move(self.root, self.box / "gone")                 # the worktree of the task has been removed
         (self.box / "elsewhere").mkdir()
         self.assertIn("удалены", self.call("finish", run, cwd=self.box / "elsewhere"))

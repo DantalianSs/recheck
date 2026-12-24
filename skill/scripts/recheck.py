@@ -800,13 +800,13 @@ def start(given):
     shut, changed = [n for n in changed if n in everything and n not in seen], run.shadow.visible(changed)
     beside = [n for n in changed if n not in opened and not TEXTS.search(n)]
     if opened and beside and top:                                 # without git a reviewer sees only what is named, so a program that the text speaks of has to stand next to it
-        shutil.rmtree(path)
+        remove(path)
         fail(f"Рядом с кодом ({brief(beside)}) запись решений не открывается: для его проверяющего это доводы автора. Проверь её отдельным запуском: --open ФАЙЛ")
     if wrong := [n for n in opened if n not in changed]:
-        shutil.rmtree(path)
+        remove(path)
         fail(f"Открыть нельзя: {brief(wrong)}. Открывается файл, названный по имени, а не папка, секрет или то, что закрыл пользователь. Новых правок в файле нет — назови его и в --files: --files ФАЙЛ --open ФАЙЛ")
     if not changed:
-        shutil.rmtree(path)
+        remove(path)
         fail("Проверять нечего: изменений нет или все они закрыты от проверяющего. Если задача уже в основной ветке, укажи коммит до неё: --base КОММИТ. Проверить надо саму запись решений или план — открой по имени: --open ФАЙЛ")
     code = run.shadow.mix(before, now, [n for n in changed if not NOT_CODE.search(n)])           # not by their names: a command may not be as long as it likes
     text = "\n".join(line[1:] for line in run.shadow.diff("-U0", before, code).splitlines() if line[:1] in "+-")
