@@ -29,6 +29,17 @@
 - [4 questions to ask before fixing an AI reviewer's findings](https://evilmartians.com/chronicles/4-questions-to-ask-before-fixing-an-ai-reviewers-findings-and-the-humanness-of-saying-no), Evil Martians, 15.12.2026. Перечислить новые состояния и побочные действия. Третье исправление одного механизма — остановиться.
 - [Ending the infinite AI code review loop](https://dev.to/taoufiqlotfi/ending-the-infinite-ai-code-review-loop-1nb4), 17.12.2026. Пятнадцать кругов за 26 часов, пока остановку не стал решать скрипт. Опыт одного автора.
 
+## Как узнать ключ внутри файла
+
+- [Правила gitleaks](https://github.com/gitleaks/gitleaks/blob/master/config/gitleaks.toml), взяты 23.12.2026. Отсюда начала ключей большинства сервисов и длины у тех, где она постоянная. Правило «слово key рядом с любой строкой» не взято: на открытых проектах оно почти всегда срабатывало на обычные имена из кода.
+- [Детекторы TruffleHog](https://github.com/trufflesecurity/trufflehog/tree/main/pkg/detectors), прочитано 24.12.2026. Точный вид ключей Resend (`re_`, 8 знаков, `_`, 24 знака), SendGrid и npm.
+- [Authenticating](https://discordpy-self.rtfd.io/en/latest/authenticating.html), discord.py-self. Первая часть токена Discord — номер пользователя в base64, поэтому вид у неё узнаваемый. Сам Discord этого не описывает. Прочитана только выдержка.
+- [Secret formats](https://openrouter.ai/docs/guides/features/guardrails/secret-formats), OpenRouter, прочитано 23.12.2026. Короткий список того, что скрывают перед отправкой в модель. Из него взята сама мысль заменять ключ, а не закрывать файл.
+- [Token formats](https://developers.cloudflare.com/fundamentals/api/get-started/token-formats/), Cloudflare, прочитано 23.12.2026. Новые начала `cfut_`, `cfat_`, `cfk_`.
+- [Stateless GitHub App installation tokens](https://github.blog/changelog/2026-10-02-stateless-github-app-installation-tokens-rolled-out/), GitHub, 02.10.2026. Токены `ghs_` стали длиной около 520 знаков и с точками внутри, поэтому длина здесь не проверяется. Прочитана только выдержка.
+- [API keys](https://supabase.com/docs/guides/api/api-keys), Supabase. Вид `sb_secret_…`. Прочитана только выдержка.
+- [I created a Gemini API key and got AQ. instead of AIza](https://dev.to/rapls/i-created-a-gemini-api-key-and-got-aq-instead-of-aiza-3dp3), лето 2026. Новые ключи Gemini начинаются с `AQ.`. Опыт одного автора, но то же пишут на форуме Google.
+
 ## Как устроен Codex
 
 Проверено запусками на Codex CLI 0.179.0, 23.12.2026.

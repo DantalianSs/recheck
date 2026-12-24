@@ -2,9 +2,14 @@
 
 No network, no real Codex, nothing outside temporary folders.
 """
+import base64
 import importlib.util
 import json
 import os
+import random
+import re
+import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -27,6 +32,15 @@ PROFILE = """# Project
 
 Другое.
 """
+
+
+def script():
+    """The script itself as a module."""
+    spec = importlib.util.spec_from_file_location("recheck", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.dont_write_bytecode = True
+    spec.loader.exec_module(module)
+    return module
 
 
 class Case(unittest.TestCase):
@@ -72,7 +86,7 @@ class Case(unittest.TestCase):
         self.git("commit", "-qm", "start")
 
     def call(self, *arguments, code=0, cwd=None):
-        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, errors="surrogateescape")
+        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, errors="surrogateescape", timeout=30)
         self.assertEqual(done.returncode, code, f"{arguments[0]}: {done.stdout}\n{done.stderr}")
         return done.stdout + done.stderr
 
@@ -620,6 +634,312 @@ class Closed(Case):
         self.assertNotIn(".ssh", line)
 
 
+def drawn(head, length, letters=string.ascii_letters + string.digits):
+    """A key of this shape, drawn anew each time: a ready one in this file would make GitHub refuse the push."""
+    return head + "".join(random.choice(letters) for _ in range(length - 6)) + ("aB3cD4" if letters[-1:] == "9" else "a3b4c5")
+
+
+class Keys(Case):
+    def setUp(self):
+        super().setUp()
+        random.seed(1)                                            # the search goes by likelihood, and a test has to give the same answer every time
+
+    HEX, URL = "0123456789abcdef", string.ascii_letters + "-_" + string.digits
+
+    def copy(self, run, *names):
+        """What the reviewer gets: these files of the copy, its whole history and the task."""
+        self.call("prepare", run, "opus")
+        place = run / "copies/opus"
+        return place, "".join((place / n).read_text() for n in names) + self.git("log", "-p", cwd=place) + (run / "task-opus.md").read_text()
+
+    def test_keys_inside_files_are_covered_and_the_code_stays(self):
+        known = [drawn("sk-" + "ant-api03-", 93), drawn("sk-" + "proj-", 100), drawn("sk-" + "or-v1-", 64, self.HEX), drawn("gh" + "p_", 36), drawn("gh" + "s_12345_" + "eyJhbGciOiJSUzI1NiJ9.", 300), drawn("glp" + "at-", 20), drawn("https://api.telegram.org/bot8123456789" + ":AA", 33, self.URL), drawn("AI" + "za", 35),
+                 drawn("AQ" + ".Ab8", 48), drawn("xo" + "xb-" + drawn("", 12, string.digits)[:-6] + "904173-", 40), drawn("https://hooks.slack" + ".com/services/T01ABCDEF/B01ABCDEF/", 24), drawn("sk" + "_live_", 24), drawn("cf" + "ut_", 48), drawn("vc" + "p_", 40), drawn("sb_se" + "cret_", 31), drawn("np" + "m_", 36),
+                 drawn("ey" + "JhbGciOiJIUzI1NiJ9.ey" + "Jzdw.", 43), "h" + "f_" + "".join(random.choice(string.ascii_letters) for _ in range(28)) + "aBcDeF", "AK" + "IA" + "".join(random.sample(string.ascii_uppercase + "234567", 16))]
+        quiet = [drawn("", 32, self.HEX), drawn("", 40), "S3cret" + "!word", drawn("", 24), "0b7c9d1e-5f3a-4c2b-8e6d-109832547612", drawn("", 30), drawn("", 32, self.HEX), drawn("1", 351, self.URL), drawn("gh" + "p_", 36)]
+        code = "".join(f"k{n} = '{key}'  # line {n}\n" for n, key in enumerate(known)) + f"API_KEY = '{quiet[0]}'\nDB = 'postgres://app:{quiet[2]}@db/app'\nhead = {{'Authorization': 'Bearer {quiet[3]}'}}\nos.environ.setdefault('APP_SECRET', '{quiet[4]}')\nclient = Client(StringSession('{quiet[7]}'), 12345, api_hash='{quiet[6]}')\n"
+        (self.root / "data.bin").write_bytes(b"\0\1\xff " + quiet[8].encode() + b"\0 end")
+        self.project(**{"config.py": code, "deploy/ci.yml": f"token: {known[3]}\r\naws_secret_access_key: {quiet[1]}\r\nname: x\r\n", "CLAUDE.md": f"## Записи\n\nтайна\n\n## Запуск\n\ncurl -H 'Authorization: Bearer {quiet[3]}'\n"})
+        self.put("app.py", f"key = '{known[0]}'\n\ndef total(a):\n    return sum(a) + 1\n")
+        self.put("new.json", json.dumps({"size": 5, "body": json.dumps({"clientSecret": quiet[5]}), "token": known[16]}))
+        run = self.start()
+        files = ("config.py", "deploy/ci.yml", "app.py", "new.json", "CLAUDE.md")
+        for name in files:
+            self.assertIn(name, self.line("Внутри файлов есть ключи"))
+        (run / "request.md").write_text(f"Посчитай сумму, ключ {known[1]}")
+        place, shown = self.copy(run, *files)
+        self.assertFalse([key for key in known + quiet if key[-9:] in shown])
+        self.assertIn("k0 = 'sk-ant-api03-0000", shown)
+        self.assertIn('"token": "ey' + 'JhbGciOiJIUzI1NiJ9.ey' + 'Jzdw.0000', shown)      # of a signed token only the signature is a secret
+        self.assertIn("## Запуск\n\ncurl -H 'Authorization: Bearer 0000", shown)
+        self.assertRegex((place / "data.bin").read_bytes(), rb"^\x00\x01\xff gh[p]_0+\d+\x00 end$")
+        self.assertEqual([len(line) for line in (place / "config.py").read_text().splitlines()], [len(line) for line in code.splitlines()])
+        compile((place / "config.py").read_text(), "config.py", "exec")
+        self.assertEqual(json.loads((place / "new.json").read_text())["size"], 5)
+        self.assertTrue((place / "deploy/ci.yml").read_bytes().endswith(b"\r\nname: x\r\n"))
+        self.assertIn("+    return sum(a) + 1", shown)
+        self.assertEqual((self.root / "config.py").read_text(), code)      # the project itself stays as it was
+
+    def test_a_key_is_found_however_it_is_written(self):
+        github, telegram, plain = "gh" + "p_{}", "https://api.telegram.org/bot8123456789" + ":AA{}/sendMessage", string.ascii_letters + string.digits
+        django = string.ascii_lowercase + "!@#$%^&*(-_=+)" + string.digits
+        forms = [(telegram, 33, self.URL), (json.dumps({"text": f"key:\n{github}\nend"}), 36, plain), (f"docker login ghcr.io -u me -p{github}", 36, plain), (f"https://x.org/?next=a%3Ftoken%3D{github}", 36, plain), ("AK" + "IA{}/20261223/us-east-1", 16, string.ascii_uppercase + "234567"),
+                 ("API_KEY: str = '{}'", 40, plain), ('export const apiKey: string | undefined = "{}";', 40, plain), ('const apiKey string = "{}"', 40, plain), ('#define API_KEY "{}"', 40, plain), ("api_key\t=\t'{}'", 40, plain), ("run --token {} --fast", 40, plain), ("TOKEN={}", 40, plain),
+                 ("SECRET_KEY = 'django-insecure-{}'", 50, django), ("'key' => 'base64:{}=',", 43, plain), ("PRIVATE = {{'private_key': '0x{}'}}", 64, self.HEX), ("postgres://app:%2F{}@host/db", 9, plain), ("postgres://app" + ":$ecret{}!@host/db", 6, plain), ("postgres://app" + ":MyPassword{}@host/db", 8, plain), ('public string ApiKey {{ get; set; }} = "{}";', 40, plain), ("SECRET_KEY=django-insecure-q&{}", 50, django), ("SECRET_KEY = 'django-insecure-q&ab=!{}'", 45, django), ("SECRET_KEY = 'qwhzkpvt8241936k&{}'", 33, django), ("SECRET_KEY: (a!{}", 47, django), ("postgres://app:7?x{}@host/db", 8, plain), ('js = "postgres://app' + ':Pa\\$s{}@host/db"', 8, plain), ("flow: {{token: a{}, b: 1}}", 39, self.HEX), ("hub login hf_{}", 34, plain), ("secret: 'v.{}'", 24, string.ascii_letters),
+                 ('DB_PASS = "{}"', 40, plain), ("Authorization: Key {}", 40, plain), ('buildConfigField("String", "API_KEY", "\\"{}\\"")', 40, plain), ('api_key <- "{}"', 40, plain), ('if (apiKey != "{}")', 40, plain), ("https://x.org/?api_key={}#top", 32, self.HEX), ("postgres://app:Kd#{}@host/db", 8, plain),
+                 ("const apiKey = process.env.API_KEY || '{}';", 40, plain), ('key = os.environ.get("API_KEY") or "{}"', 40, plain), ('api_key: str = Field(default="{}")', 40, plain), ('<add key="ApiToken" value="{}"/>', 40, plain),
+                 ('"Server=db;Password=a{};Database=app"', 22, string.ascii_letters), ("export API_TOKEN={}; ./deploy.sh", 40, self.HEX), ("[docs](https://x.org/?api_key={})", 32, self.HEX), ('curl "https://x.org/?api_key={}&id=$ID"', 32, self.HEX), ("fetch(`https://x.org/?key={}&q=${{city}}&units=metric`)", 32, self.HEX), ("https://x.org/?api_key={}&amp;to=a@b.org", 32, self.HEX), ("**[docs](https://x.org/?api_key={})**", 32, self.HEX), ('"https://x.org/?key={}&$rest"', 32, self.HEX), ('"https://x.org/?api_key={}&debug-mode=$DEBUG"', 32, self.HEX), ('"Authorization": "token {}"', 40, self.HEX)]
+        keys = [drawn("", length, letters) for _, length, letters in forms]
+        keys[4] = "".join(random.sample(forms[4][2], 16))
+        self.project(**{"forms.txt": "".join(form.replace("{{", "{").replace("}}", "}").replace("{}", key) + "\n" for (form, _, _), key in zip(forms, keys))})
+        self.put("new.py")
+        place, shown = self.copy(self.start(), "forms.txt")
+        self.assertFalse([form for (form, _, _), key in zip(forms, keys) if key[-9:] in shown])
+        for words in ("/sendMessage\n", '\\nend"}', "/20261223/us-east-1", "API_KEY: str = '0000", "'base64:0000", "'0x0000", "://app:0000", "@host/db", '&id=$ID"', "&q=${city}&units=metric`", "&amp;to=a@b.org", ")**", '&$rest"', "app:00\\$0000", '&debug-mode=$DEBUG"'):
+            self.assertIn(words, shown)
+
+    def test_a_key_of_a_known_form_does_not_have_to_look_drawn(self):
+        """Letters without a single digit look like a name, and short pieces like words: one key in a hundred is like that."""
+        letters = lambda length: "".join(random.choice(string.ascii_letters) for _ in range(length))
+        user = base64.b64encode(b"104857601048576010").decode()
+        forms = {"-----BEGIN " + "PRIVATE KEY-----\n{}\n-----END " + "PRIVATE KEY-----": letters(64), "x = 'np" + "m_{}'": letters(36), "pn" + "u_{}": letters(36), "vc" + "p_{}": letters(48), "glp" + "at-{}": f"{letters(6)}-{letters(6)}_{letters(6)}", "S" + "G.{}": f"{letters(22)}.{letters(43)}", "GOC" + "SPX-{}": f"{letters(6)}-{letters(6)}_{letters(6)}-{letters(7)}",
+                 "gl" + "sa_{}_0a1b2c3d": letters(32), "re" + "_AbCdEfGh_{}": "".join(random.choice("abcdefghijkQXZ") for _ in range(24)), f"login({user}" + ".GaBcDe.{})": f"{letters(9)}_{letters(9)}-{letters(18)}", "aws_secret_access_key = '{}'": "/".join(drawn("", 7) for _ in range(5)) + "+", "API_KEY={}": "-".join(drawn("", 7) for _ in range(4))}
+        self.project(**{"forms.txt": "".join(form.replace("{}", key) + "\n" for form, key in forms.items())})
+        self.put("new.py")
+        _, shown = self.copy(self.start(), "forms.txt")
+        self.assertFalse([form for form, key in forms.items() if key[-9:] in shown])
+
+    def test_nothing_is_left_of_a_password_in_an_address(self):
+        begin, words = "Tr0ub4dor", {"percent.py": "%50%40%73%73%77%30", "signs.py": "#$!?&*!!", "both.py": "pa$$w0rd!", "capitals.py": "EX_7QR" + "852", "brace.py": "{x9!kQ2z", "json.json": r"\u0070\u0040sS7k", "a_short.py": "Tr0ub4dor", "long.py": "Tr0ub4dor" + "9Zq77Lm"}
+        self.project(**{name: f'"redis://app:{word}@db"\n' for name, word in words.items()})
+        self.put("new.py")
+        place, shown = self.copy(self.start(), *words)
+        left = {name: re.search("app:(.*)@db", (place / name).read_text())[1] for name in words}
+        self.assertFalse({name: text for name, text in left.items() if re.search("[^0-9_]", text)})
+        self.assertEqual(len(set(left.values())), len(words))      # and every one has its own number
+        self.assertEqual([len(left[name]) for name in ("percent.py", "json.json", "signs.py")], [6, 6, 8])
+
+    def test_one_key_is_the_same_everywhere_and_another_one_is_not(self):
+        old, new, third, fourth, short, word = *(drawn("", 40) for _ in range(4)), "Forge" + "2024", "backend"
+        self.project(**{"a_note.md": f"The token: {third}.\n", "z_client.py": f"connect('{third}', 'redis://:{word}@cache', 'mysql://app:{short}@db', 'postgres://app" + f":12345678@db')\nassert setup['password'] == '{short}', backend, 'xyz0123456789+/'\n", "settings.py": f"API_KEY = '{old}'\n", "compose.yml": f"X: ${{API_KEY:-{fourth}}}\n", "run.sh": f"curl https://x.org/{fourth}\n", "test_settings.py": f"from settings import API_KEY\nassert API_KEY == '{old}'\n"})
+        self.put("settings.py", f"API_KEY = '{new}'\nOLD_KEY = '{old}'\nassert API_KEY != OLD_KEY\n")
+        self.put("test_settings.py", f"from settings import API_KEY\nassert API_KEY == '{new}', '{old}'\n")
+        place, shown = self.copy(self.start(), "settings.py", "test_settings.py", "z_client.py", "compose.yml", "run.sh")
+        self.assertFalse([key for key in (old, new, third, fourth, short) if key[-9:] in shown])
+        self.assertRegex((place / "z_client.py").read_text(), "'redis:/" + "/:000000\\d@cache'.*app:0000000\\d@db'.*\n.*, backend, 'xyz0123456789\\+/'\n")      # an ordinary word or number is a password only in the address
+        subprocess.run([sys.executable, "test_settings.py"], cwd=place, env=self.env, check=True)
+
+    def test_a_private_key_keeps_its_shape(self):
+        lines = [drawn("", 64) for _ in range(8)] + ["abc="]
+        begin, end, headers = "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----", "Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,0F1E2D\n\n"
+        certificate = f"OPEN = '''-----BEGIN {'CERTIFICATE'}-----\n{drawn('', 60)}1234\nAbCd==\n-----END {'CERTIFICATE'}-----'''\n"
+        self.project(**{"key.xml": '<key v="' + "&#10;".join([begin, *lines, end]) + '"/>\n', "account.json": json.dumps({"private_key": "\n".join([begin, *lines, end, ""]), "id": 7}), "sign.py": f"MARK = '{begin}'\nKEY = '''{begin}\n{headers}" + "\n".join(lines) + f"\n{end}'''\n" + certificate,
+                        "check.py": f"def wrap(body):\n    assert not body.startswith('{begin}')\n    return '{begin}' + body + '{end}'\n"})
+        self.put("new.py")
+        run = self.start()
+        place, shown = self.copy(run, "account.json", "sign.py", "key.xml")
+        self.assertFalse([line for line in lines if line in shown])
+        self.assertEqual(json.loads((place / "account.json").read_text())["private_key"].count("\n"), 11)
+        self.assertTrue((place / "sign.py").read_text().startswith(f"MARK = '{begin}'\nKEY = '''{begin}\n{headers}0000"))
+        self.assertTrue((place / "sign.py").read_text().endswith(certificate))
+        self.assertEqual((place / "check.py").read_text(), (self.root / "check.py").read_text())
+        self.assertNotIn("check.py", self.line("Внутри файлов есть ключи"))
+
+    def test_code_around_a_private_key_still_works(self):
+        lines, begin, end = ["MIIEvQIBADANBgkqhkiG9w0" + "BAQEFAASC", *(f"{drawn('', 10)}/{drawn('', 10)}+{drawn('', 10)}" for _ in range(4)), "Rk3vQ9x"], "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----"
+        self.project(**{"even.php": f'$k = "{begin}\\n" .\n  "{lines[0]}\\n" .\n  "{lines[1]}\\n" .\n  "{end}";\n', "even.py": f"KEY = (b'{begin}\\n'\n  b'{lines[0]}\\n'\n  b'{lines[1]}\\n'\n  b'{end}')\n", "short.py": "KEY = (" + "\n       ".join(repr(f"{line}\n".encode()) for line in (begin, *lines, end)) + ")\n", "sign.php": f'$k = "{begin}\\n" .\n' + "".join(f'  "{line}\\n" .\n' for line in lines) + f'  "{end}";\n',
+                        "gson.json": json.dumps({"private_key": "\n".join([begin, *lines, end]).replace(lines[-1], lines[-1] + "="), "url": "a/b"}).replace("=", "\\u003d").replace("+", "\\u002B").replace("/", "\\/")})
+        self.put("new.py")
+        place, shown = self.copy(self.start(), "short.py", "sign.php", "gson.json", "even.php", "even.py")
+        self.assertFalse([part for line in lines for part in line.replace("+", "/").split("/") if part in shown])
+        self.assertEqual((place / "even.php").read_text().count('\\n" .\n  "'), 3)
+        for name in ("short.py", "even.py"):
+            self.assertEqual(eval((place / name).read_text().split("=", 1)[1]).count(b"\n"), (self.root / name).read_text().count("\\n"))
+        self.assertEqual(json.loads((place / "gson.json").read_text())["url"], "a/b")
+
+    def test_a_private_key_put_together_in_code_is_covered_to_its_end(self):
+        begin, end, first, last = "-----BEGIN " + "PRIVATE KEY-----", "-----END " + "PRIVATE KEY-----", [f"{drawn('', 58)}/{drawn('', 9)[:5]}" for _ in range(2)], "Rk3v"
+        ways = {"plus.py": lambda rows: "pem = " + " + ".join(repr(row + "\n") for row in rows),
+                "add.py": lambda rows: "pem = ''\n" + "\n".join(f"pem += '{row}\\n'  # it's one more line" for row in rows),
+                "append.py": lambda rows: "k = []\n" + "\n".join(f"k.append('{row}\\n')" for row in rows) + "\npem = ''.join(k)",
+                "f.py": lambda rows: "pem = (" + "\n".join(f"f'{row}\\n'" for row in rows) + ")",
+                "one.py": lambda rows: "pem = '" + "\\n".join(rows[:-1]) + "\\n' + '" + rows[-1] + "'",
+                "moved.py": lambda rows: "pem = '" + "\\n' + '".join(rows[:-1]) + "' + '\\n" + rows[-1] + "'",
+                "last.py": lambda rows: "pem = ('" + "\\n'\n  '".join(rows[:-1]) + "\\n" + rows[-1] + "')",
+                "named.py": lambda rows: "\n".join(f"l{n} = '{row}'" for n, row in enumerate(rows)) + "\npem = '\\n'.join([" + ", ".join(f"l{n}" for n in range(len(rows))) + "])",
+                "space.py": lambda rows: "pem = '''" + "\n".join([*rows[:-2], rows[-2] + " ", rows[-1]]) + "'''"}
+        self.project()
+        for keys in ([first[0]], [first[1]], [*first, last + "=="]):
+            rows = [begin, *keys, end]
+            for name, make in ways.items():
+                self.put(name, make(rows) + "\n")
+            place, shown = self.copy(self.start(), *ways)
+            self.assertFalse([key for key in keys if key[-8:] in shown] + [last] * (last in shown))
+            for name in ways:
+                made = {}
+                exec((place / name).read_text(), made)
+                got = [row.strip() for row in made["pem"].strip().split("\n")]
+                self.assertEqual(([got[0], got[-1]], [len(row) for row in got]), ([begin, end], [len(row) for row in rows]), name)
+            self.assertEqual((place / "add.py").read_text().count("# it's one more line"), len(rows))
+        module = script()
+        found = module.Keys()
+        texts = [f"{begin}\n{key}\n{end}\n" for key in first]
+        found.learn("".join(texts))
+        self.assertNotEqual(*map(found.cover, texts))              # one key instead of another is a change, and it has to be seen
+
+    def test_a_key_is_remembered_to_the_end_of_the_run(self):
+        self.project()
+        key = drawn("", 40)
+        self.put("app.py", f"API_KEY = '{key}'\n")
+        run = self.start("--loop")
+        self.call("review", run)
+        for text in (f"connect('{key}')\n", f"connect('{key}')\nx = 1\n"):         # in the second round its name is gone, in the third even the state before does not know it
+            self.put("app.py", text)
+            self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::connect")
+            self.call("review", run)
+            self.assertNotIn(key[-9:], json.dumps(self.seen()))
+        self.assertIn("connect('0000", self.seen()["diff"])
+
+    def test_a_key_is_remembered_from_a_state_nobody_has_reviewed(self):
+        self.project()
+        self.put("app.py", "x = 2\n")
+        run, key = self.start(), drawn("", 40)
+        self.put("app.py", f"API_KEY = '{key}'\n")
+        self.assertIn("внутри файлов: app.py", self.call("review", run, code=1))
+        self.put("app.py", f"connect('{key}')\n")                 # it was told, and then lost its name
+        self.put("late.py")
+        self.assertIn("новые файлы", self.call("review", run, "--seen", code=1))       # one more stop: the state before is not the last one any more
+        self.call("review", run, "--seen")
+        self.assertIn("connect('0000", self.seen()["diff"])
+        self.assertNotIn(key[-9:], json.dumps(self.seen()))
+        other = drawn("", 40)
+        self.put("app.py", f"API_KEY = '{other}'\n")
+        self.call("snap", run)
+        self.put("app.py", f"connect('{other}')\n")
+        self.call("prepare", run, "opus", "--seen")
+        self.assertNotIn(other[-9:], (run / "copies/opus/app.py").read_text())
+
+    def test_a_key_is_named_before_it_is_shown(self):
+        late = drawn("", 40)
+        self.project(**{"late.py": f"x = '{late}'\n"})
+        self.put("new.py")
+        run = self.start("--loop")
+        self.put("late.py", f"api_key = '{late}'\npassword = 'simple'\n")                      # it has been there all the time, but nobody could know that it is a key
+        self.put("app.py", f"TOKEN = '{drawn('gh' + 'p_', 36)}'\npassword = 'qwerty'\n")
+        said = self.call("review", run, code=1)
+        self.assertIn("Появились ключи или пароли внутри файлов: app.py, late.py", said)
+        self.assertNotIn("новые файлы", said)
+        self.assertFalse(list(self.fake.glob("seen-*")))
+        self.call("review", run, "--seen")
+        self.put("more.py", f"TOKEN = '{drawn('gh' + 'p_', 36)}'\n")
+        said = self.call("close", run, "--scenarios", "1/1", "--fixed", "more.py::TOKEN")
+        self.assertIn("проверяющий их увидит: more.py. Появились ключи или пароли внутри файлов: more.py", said)
+        self.call("review", run)                                  # it has just been said
+
+    def test_keys_of_both_states_are_named(self):
+        key, other = drawn("gh" + "p_", 36), drawn("", 40)
+        self.project(**{"old.py": f"K = '{key}'\n", "app.py": f"T = '{other}'\n", ".gitignore": ".venv\n"})
+        self.put(".venv/pyvenv.cfg", "home = /usr/bin\n")
+        self.put(".venv/lib/python3.12/site-packages/own/config.py", f"K = '{key}'\n")
+        (self.root / ".venv/lib/python3.12/site-packages/own/config.py").chmod(0o555)
+        (self.root / "old.py").unlink()
+        self.put("new.py")
+        run = self.start()
+        self.assertIn("old.py", self.line("Внутри файлов есть ключи"))
+        (run / "request.md").write_text(f"Подключи API_KEY={other}")
+        self.assertIn("внутри файлов: app.py", self.call("review", run, code=1))      # at the start nobody could know it
+        self.plan(error="test failure")
+        said = self.call("review", run, "--seen", code=3)
+        self.assertIn("old.py", said.split("ключи внутри")[1].split("Ревью не состоялось")[0])      # said before the code has gone, not after a good answer
+        place, shown = self.copy(run, "app.py", ".venv/lib/python3.12/site-packages/own/config.py")
+        self.assertFalse([one for one in (key, other) if one[-9:] in shown])
+        self.assertEqual((place / ".venv/lib/python3.12/site-packages/own/config.py").stat().st_mode & 0o555, 0o555)
+        for n in range(13):
+            self.put(f".venv/lib/python3.12/site-packages/own/part{n}.py", f"K = '{key}'\n")
+        self.assertIn("keys.txt", self.call("review", run, "--seen", code=3))
+        self.assertIn(".venv/lib/python3.12/site-packages/own/part7.py", (run / "keys.txt").read_text().splitlines())
+
+    def test_samples_words_and_public_things_stay(self):
+        ordinary = {
+            "docs/setup.md": "export OPENAI_API_KEY=sk-your-api-key-goes-here-please\nKEY=sk-ant-xxxxxxxxxxxxxxxxxxxxxxxx\nGITHUB_TOKEN=ghp_your_own_token_goes_here\nAWS_ID=AKIAIOSFODNN7EXAMPLE\npostgres://postgres:postgres@localhost/db and postgres://user:password@host/db and mysql://root:my-secret-pw@db and redis://u:password123@db and redis://:SET_ME_ON_SERVER_2@db and redis://:__CHANGE_ME__openssl_rand_hex__@db and mysql://app:!ChangeMe!@db and redis://:S3_SECRET_KEY_2@db and redis://:%PASSWORD%@db and redis://u:&lt;password&gt;@db\nGITLAB_TOKEN=glp" + "at-your_token_goes_here\n",
+            "api.ts": "async function signIn(credentials: SignInWithIdTokenCredentials2, token: GetTokenFromRequestHeader) {}\nconst key = getTokenFromRequest2024Header(a)\nsign({ key: ed25519PrivateKeyBytes, secret: hmacSha256Secret512, token: base64EncodedKey256Bit })\nconst cacheKey = Keys.UserIdByOrgId2x4;\nconst mapKey = getUserIdByOrgIdV2;\nif (e.key === `UIKeyInputUpArrow`) {}\nexport const HASH_KEY = 0x9E3779B97F4A7C15;\n",
+            "url.py": "key = self.idToUrlMapV2x\nHASH_KEY = 0x9E3779B97F4A7C15\nfrom transformers import AutoTokenizer, Qwen3MoeForCausalLM\nurl = 'http://localhost:3000?email=user@test.dev'\n",
+            "migration.php": "ALTER TABLE a DROP FOREIGN KEY FK_8D93D649F5B7AF75;\nUNIQUE KEY `UNIQ_8D93D649E7927C74` (`email`),\n", "model.py": "tokenizer = AutoTokenizer.from_pretrained('Cohere2ForAI/c4ai-command-r-v01')\nurl = '/callback#access_token=test-token&refresh_token=test-refresh&expires_in=3600'\n",
+            "token.sol": f"function keys(Bytes32ToBytes32Map storage map) internal view {{}}\nthis.token = this.erc1363ReturnFalseMock2x;\naddress constant TOKEN = 0x{drawn('', 40, self.HEX)};\n", "Dockerfile": f"ENV GPG_KEY={drawn('', 40, self.HEX)}\nRUN gpg --recv-keys {drawn('', 40, self.HEX)}\n",
+            "bun.lock": f'"js-tokens": ["js-tokens@4.0.0"],\n"token": "sha512-{drawn("", 86)}=="\n',
+            "test_marks.py": f"assert pem.startswith('-----BEGIN {'PRIVATE KEY'}-----')\ndigest = '{drawn('', 44)}'\nwrapped = wrapPrivateKeyWithPassphrase(digest)\nassert readCertificateFromStore(wrapped) == 1\nassert pem.endswith('-----END {'PRIVATE KEY'}-----')\n",
+            "pem.md": "-----BEGIN " + "PRIVATE KEY-----\n" + ("x" * 64 + "\n") * 3 + "-----END " + "PRIVATE KEY-----\n",
+            "ci.yml": f"uses: docker://node:22.11.0-alpine@sha256:{drawn('', 64, self.HEX)}\nuses: actions/create-github-app-token@{drawn('', 40, self.HEX)}\n",
+            "db.py": "url = f'postgres://{user}:{password}@{host}/db'\nother = 'postgres://%s:%s@db' % pair\nthird = 'mysql://$user:$password@db'\nfourth = 'mysql://$$USER:$$DB_PASS2@db' + 'redis://:%(password)s@db' + 'redis://:%s%s%s@db'\nsecret_name = 'My-Component_nameForV2-Beta'\nS3_KEY = 'Exports/2024/Q1/V2/Full'\n# схема://логин:пароль@хост\n",
+            "other.txt": "ruby = 'postgres://app:#{password}@db'\nswift = 'postgres://app:\\(password)@db'\nshell = redis://u:${PASS}x@db redis://u:$env:PASSWORD@db\n",
+            "style.css": ".sk-folding-cube-animation-delay-2 { color: red }\n.fc-resourceDayGridMonth-view {}\n.disk-usage-by-folder-name-2024 {}\n",
+            "install.sh": f"KEY_FPR={drawn('', 40, '0123456789ABCDEF')}\nPUBLIC_KEY_HEX={drawn('', 64, self.HEX)}\ntoken_expires=20261231T235959Z\n",
+            "lock.txt": "https://files.pythonhosted.org/packages/ghp_import-2.1.0-py3-none-any.whl\n",
+            "lock.json": json.dumps({"integrity": "sha512-" + drawn("", 86) + "==", "commit": drawn("", 40, self.HEX), "id": "550e8400-e29b-41d4-a716-446655440000"}),
+            "test_bot.py": "TOKEN = '1234567890" + ":AAF-some-Token-made-up-1'\n",
+            "logo.md": "![](data:image/png;base64," + "".join(drawn("", 76) for _ in range(40)) + ")\n"}
+        self.project(**ordinary)
+        self.put("new.py")
+        run = self.start()
+        self.assertEqual(self.line("Внутри файлов есть ключи"), "")
+        place, _ = self.copy(run)
+        for name, text in ordinary.items():
+            self.assertEqual((place / name).read_text(), text, name)
+
+    def test_a_key_that_came_with_a_fix_is_covered_too(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        key = drawn("gh" + "p_", 36)
+        self.put("app.py", f"token = '{key}'\n")
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::token")
+        self.assertIn("app.py", self.call("review", run).split("ключи внутри")[1].splitlines()[0])
+        self.assertIn("+token = 'gh" + "p_0000", self.seen()["diff"])
+        self.assertNotIn(key[-9:], self.seen()["diff"])
+        self.put("app.py", f"token = '{drawn('gh' + 'p_', 36)}'\n")
+        self.assertIn("ЕЩЁ КРУГ", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::token"))       # another key is a change too
+
+    def test_settings_of_an_environment_are_searched_as_well(self):
+        self.project(**{".gitignore": ".venv\n"})
+        self.put(".venv/pyvenv.cfg", "home = /usr/bin\n")
+        self.put(".venv/pip.conf", "[global]\r\nindex-url = https://build:" + "S3cret!word" + "@pypi.example.org/simple\r\n")
+        (self.root / ".venv/pip.conf").chmod(0o444)
+        self.put(".venv/bin/postactivate", f"export API_TOKEN={drawn('', 40)}\n")
+        self.put(".venv/bin/activate", f"deactivate () {{\n}}\nexport MY_TOKEN='{drawn('', 40)}'\nexport DB=postgres://app:{'S3' + 'cret'}@db\n")
+        self.put("new.py", "login('build', 'S3cret" + "!word')\n")
+        place, _ = self.copy(self.start())
+        self.assertRegex((place / ".venv/pip.conf").read_bytes(), rb"\]\r\nindex-url = https://build:" rb"0{10}1@pypi.example.org/simple\r\n")
+        self.assertEqual((place / "new.py").read_text(), "login('build', '00000000001')\n")
+        self.assertIn("export MY_TOKEN='0000", (place / ".venv/bin/activate").read_text())
+        self.assertIn("export DB=postgres://app:0000", (place / ".venv/bin/activate").read_text())
+        self.assertIn("export API_TOKEN=0000", (place / ".venv/bin/postactivate").read_text())
+        self.assertIn("S3cret!word", (self.root / ".venv/pip.conf").read_text())
+
+    def test_nothing_in_this_project_looks_like_a_key(self):
+        """A reviewer gets zeros instead, and then these very tests would fail in the copy."""
+        keys = script().Keys()
+        for path in (path for pattern in ("*.md", "*.py") for path in HERE.parent.rglob(pattern) if ".reviewer" not in path.parts):
+            keys.learn(path.read_text(encoding="utf-8"))
+        self.assertEqual(list(keys.found), [])
+
+    def test_no_text_makes_the_search_hang(self):
+        self.project(**{"words.txt": "key" * 150_000 + "=", "rows.json": "[" + '{"key":"a","value":1},' * 60_000 + "]\n", "pairs.txt": "key=" * 100_000 + "?\n" + "key=aaaaaaaaaaaaaaaa&" * 20_000 + "?\n", "begins.txt": ("-----BEGIN " + "PRIVATE KEY-----\n") * 5000 + "Name: a: B: c: D: e\n" * 5000, "urls.txt": "".join(f"db://a:{word * 60}!@\n" for word in ("пароль", "my", "password", "x", "__"))})
+        self.put("new.py")
+        self.start()                                              # "call" gives every command half a minute
+
+    def test_a_failed_search_for_keys_is_not_silent(self):
+        self.project()
+        self.put("new.py")
+        folder = self.box / "broken"
+        folder.mkdir()
+        self.env["PATH"], real = f"{folder}:{self.env['PATH']}", shutil.which("git")
+        for end in ("exit 128", "kill -KILL $$"):
+            (folder / "git").write_text(f"#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = grep ] && {end}; done\nexec {real} \"$@\"\n")
+            (folder / "git").chmod(0o755)
+            self.assertIn("Поиск ключей", self.call("start", code=1))
+
+
 class Safe(Case):
     def test_the_project_git_is_only_read(self):
         self.project()
@@ -1095,10 +1415,7 @@ class Rounds(Case):
         self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
 
     def test_rules_of_the_decision(self):
-        spec = importlib.util.spec_from_file_location("recheck", SCRIPT)
-        module = importlib.util.module_from_spec(spec)
-        sys.dont_write_bytecode = True
-        spec.loader.exec_module(module)
+        module = script()
         loop = lambda *rounds, size=50, attempts=0, mode="loop": {"mode": mode, "size": size, "short": True, "attempts": attempts, "rounds": [{"fixed": list(r)} for r in rounds]}
         for data, fixed, passed, grown, verdict in (
                 (loop(), [], 5, 0, "ГОТОВО"), (loop(), ["a"], 5, 10, "ЕЩЁ КРУГ"), (loop(), [], 4, 0, "ЧИНИТЬ"), (loop(attempts=2), ["a"], 4, 0, "СТОП"),

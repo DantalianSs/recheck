@@ -30,6 +30,7 @@ import os
 import re
 import select
 import shutil
+import string
 import subprocess
 import sys
 import time
@@ -86,11 +87,12 @@ def fail(text, code=1):
     sys.exit(code)
 
 
-def out(*command, cwd=None, env=None, check=True, data=None, fault=""):
-    done = subprocess.run(command, cwd=cwd, env={**os.environ, **(env or {})}, input=data, capture_output=True, text=True, errors="surrogateescape")
-    if check and done.returncode:
-        fail(f"{fault or ' '.join(map(str, command[:6])) + '…'}: {done.stderr.strip()[:600]}")
-    return done.stdout
+def out(*command, cwd=None, env=None, check=True, data=None, fault="", nothing=0):
+    """What a program prints, to the last byte: code goes this way too. "nothing" is the exit code by which a search says that it has found nothing."""
+    done = subprocess.run(command, cwd=cwd, env={**os.environ, **(env or {})}, input=None if data is None else data.encode("utf-8", "surrogateescape"), capture_output=True)
+    if check and done.returncode not in (0, nothing):
+        fail(f"{fault or ' '.join(map(str, command[:6])) + '…'}: {done.stderr.decode('utf-8', 'replace').strip()[:600]}")
+    return done.stdout.decode("utf-8", "surrogateescape")
 
 
 def read(path):
@@ -145,6 +147,132 @@ def listed(names, path):
     return f"{brief(names)} (все имена: {path})"
 
 
+# ---------------------------------------------------------------- keys inside the files
+
+def listing(text):
+    return "|".join(re.sub("#.*", "", text).split())
+
+
+# How a key begins. Both git grep -E and Python read these lists. No ordinary word begins like this:
+SURE = listing(r"""
+    sk-ant-[a-z]+[0-9]+- sk-or-v1- sk\.eyJ nvapi- tvly- pcsk_ tgp_v1_ lsv2_[a-z]{2}_                          # Anthropic, OpenRouter, Mapbox, Nvidia, Tavily, Pinecone, Together, LangSmith
+    gh[oprsu]_ github_pat_ gl(pat|dt|rt|cbt|ptt|ft|soat|agent|oas|ffct|imt)- GR1348941 _gitlab_session= ATBB   # GitHub, GitLab, Bitbucket
+    pypi-AgE dckr_[a-z]+_ CLOJARS_ AKCp cmVmdG                                                                 # PyPI, Docker, Clojars, Artifactory
+    AIza AQ\.Ab GOCSPX- ya29\. ABSK bedrock-api-key-YmVk [A-Za-z0-9_~.]{3}[0-9]Q~ AQVN LTAI                    # Google, Amazon Bedrock, Azure, Yandex, Alibaba
+    cf(ut|at|k|ast|oat)_ v1\.0-[0-9a-f]{24}- do[oprs]_v1_ HRKU- [a-z0-9]{14}\.atlasv1\. pscale_(tkn|pw|oauth)_ # Cloudflare, DigitalOcean, Heroku, Terraform, PlanetScale
+    ops_eyJ AGE-SECRET-KEY-1 tskey- [ps]at\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9]{24}\. sha256~                       # 1Password, age, Tailscale, Harness, OpenShift
+    xox[a-z]- xoxe[.-] hooks\.slack\.com/[a-z]+/ webhook\.office\.com/webhookb2/ discord(app)?\.com/api/webhooks/[0-9]+/ ([MNO][DTjz][AEIMQUYcgk][wxyz0-5]){5,6}[A-Za-z0-9]{0,3}\.[A-Za-z0-9_-]{6}\.       # Slack, Teams, Discord
+    [rs]k_(live|test|prod)_ whsec_ shp(at|ca|pa|ss)_ sq0[a-z]{3}- EZ[AT]K FLWSECK(_TEST)?- duffel_(live|test)_ shippo_(live|test)_       # Stripe, Shopify, Square, EasyPost, Flutterwave, Duffel, Shippo
+    AT[AC]TT3 lin_api_ figd_ PMAK- xkeysib- p8e- fio-u- rdme_ sm_[aps]at_ s-s4t2(ud|af)- (sc|ext|scauth|authress)_[a-z0-9]{5,30}\.[a-z0-9]{4,6}\.acc[_-]       # Atlassian, Linear, Figma, Postman, Brevo, Adobe, Frame.io, ReadMe, SettleMint, 42, Authress
+    sntr(ys|yu)_ NRAK- dt0c01\.[A-Za-z0-9]{24}\. eyJrIjoi eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]*\. ZXlKaGJHY2lPaU             # Sentry, New Relic, Dynatrace, Grafana, any JWT
+""")
+# Names from the code may begin like this too, so the rest has to look drawn by lot: ".sk-folding-cube", "npm_config_cache", "dp.st.previousValue".
+WORDY = listing(r"""
+    sk-(proj|svcacct|admin|lf)- sk[-_] csk- fc- gsk_ r8_ xai- pplx- 1//0 y0_                                   # OpenAI, Langfuse and many others, Cerebras, Firecrawl, Groq, Replicate, xAI, Perplexity, Google, Yandex
+    rubygems_ dapi pul- vc[a-z]_ nfp_ rnd_ sbp_ napi_ fo1_ fm1[ar]_ fm2_ hv[bs]\. dp\.(pt|st|ct|sa|scim|audit)\.          # RubyGems, Databricks, Pulumi, Vercel, Netlify, Render, Supabase, Neon, Fly, Vault, Doppler
+    xapp- ntn_ pat[A-Za-z0-9]{14}\. glc_ re_ sgp_ base64:                                                     # Slack, Notion, Airtable, Grafana, Resend, Sourcegraph, Laravel
+""")
+# And these are told by the length: a Telegram bot, AWS, Hugging Face, Facebook and Square, Facebook apps, Twilio, Supabase, 1Password, ClickHouse, Infracost, Octopus, MaxMind, Scalingo, old Notion, NuGet, crates.io, npm and Prefect, GitLab, Grafana, Google, Resend, SendGrid.
+EXACT = {"(bot)?[0-9]{6,12}:A": "[A-Za-z0-9_-]{34}", "A(KIA|SIA|BIA|CCA|3T[A-Z0-9])": "[A-Z0-9]{16}", "(hf|api_org)_": "[A-Za-z0-9]{34}", "EAA[A-Z]": "[A-Za-z0-9_-]{60,}", r"[0-9]{15,16}(\||%7C)": "[A-Za-z0-9_-]{27,40}", "SK": "[0-9a-fA-F]{32}",
+         "sb_secret_": "[A-Za-z0-9_-]{31}", "A3-[A-Z0-9]{6}-": "[A-Z0-9-]{26,30}", "4b1d": "[A-Za-z0-9]{38}", "ico-": "[A-Za-z0-9]{32}", "API-": "[A-Z0-9]{26}", "[A-Za-z0-9]{6}_": "[A-Za-z0-9]{29}_mmk", "tk-us-": "[A-Za-z0-9_-]{48}",
+         "secret_": "[A-Za-z0-9]{43}", "oy2": "[a-z0-9]{43}", "cio": "[A-Za-z0-9]{32}", "(npm|pnu)_": "[A-Za-z0-9]{36}", "gl(pat|dt|rt|cbt|ft|soat|ffct)-": "[A-Za-z0-9_-]{20}", "glsa_": "[A-Za-z0-9]{32}_[0-9A-Fa-f]{8}", "GOCSPX-": "[A-Za-z0-9_-]{28}",
+         "re_[A-Za-z0-9]{8}_": "[A-Za-z0-9]{24}", r"SG\.": r"[A-Za-z0-9_-]{20,24}\.[A-Za-z0-9_-]{39,50}"}
+BODY, SIGN = "[A-Za-z0-9_./+=~-]{16,}", "[A-Za-z0-9!@#$%^&*()_=+-]"
+MIXED = SIGN + "{40,}"                            # this is how Django makes its keys
+BORDER = r"""\\[nrt]|\\x[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|%[0-9A-Fa-f]{2}|[ "'`]-[A-Za-z]"""      # a letter before a key that is not a part of it: "\nghp_…", "%3Dghp_…", "-pghp_…"
+# A key without such a beginning is told by what it is called; the last names are the way into a Telegram account. Between the name and the value stand a few signs, or also a type, or the place to look first:
+# api_key = "…", "clientSecret": "…", setenv("TOKEN", "…"), --token …, apiKey: string = "…", ApiKey { get; set; } = "…", <add key="Token" value="…"/>, key = process.env.KEY || "…"
+NAME = "|".join("".join(f"[{c.upper()}{c}]" if c.isalpha() else c for c in word) for word in ("key", "token", "secret", "pass", "pwd", "cred", "api_?hash", "string_?session", "session_?string"))
+FIELD = f"(?:{NAME})(?![Ii][SsZz])[A-Za-z0-9_]{{0,40}}" + r"""(?:["'`]?(?:[][ .&<>*|?!=():\t][][A-Za-z0-9_ .&<>*|?!=():\t]{0,60})?(?:=>?|<-|[|][|]|[?][?:]| or|:|[(]) *["'`]|["'`][)]?, *["'`\\]{1,3}| *[{] *get;[^=]{1,30}= *["'`]|[]["'`=:>(){}|?*\\ \t]{1,8})"""
+AUTH = r"""(?:[Bb](?:earer|asic)|[Aa]uthorization["': ]+[A-Za-z-]+) """
+# git finds the lines where a key may stand, Python decides. With ".*" git would take a minute for a JSON file in one line
+HINT = f"(^|[^A-Za-z0-9]|{BORDER})(({SURE}|{WORDY}){BODY}|{'|'.join(a + b for a, b in EXACT.items())})|({NAME}|[Bb]earer|[Bb]asic|[Aa]uthorization).{{0,120}}({BODY}|{MIXED})" + r"""|://[^][ "'`<>/:@?#]*:[^][ "'`<>/@]{6,}@"""
+PEM = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?P<body>(?:(?!-----BEGIN ).)*?)(?=-----END )", re.S)
+# The last line of a private key may be too short to be looked for: it is covered where it stands, after a covered one. A quote or the end of a line stands on both sides of it, but not of a name in the code
+TAIL = re.compile(r"""(\A[\d+/=]{0,80}\s[\s#*>+|/-]{0,80}|["'`]|\\[nrt\n][ \t]*|&#\w+;)((?:\\u00[0-9A-Fa-f]{2}|\\/|[A-Za-z0-9+/=]){1,60})(?=["'`]|\\+[nrt]|&#|\s*(?:\n|\Z))""")
+LEFT = "(?:(?<![A-Za-z0-9])|" + "|".join(f"(?<={one})" for one in BORDER.split("|")) + ")"
+KEY = re.compile(f"{LEFT}(?:{SURE}|(?P<wordy>{WORDY}))(?P<body>{BODY})")
+COUNTED = re.compile(f"{LEFT}(?:{'|'.join(f'{a}(?P<n{n}>{b})' for n, (a, b) in enumerate(EXACT.items()))})(?![A-Za-z0-9])")
+CALLED = re.compile(rf"""(?:(?P<name>{FIELD})|{AUTH})(?:(?P<body>(?:django{SIGN}{{50,}}|{BODY}(?![)&#](?![\w.-]+[=;]){SIGN}{{0,50}}[!@$^*(])|{MIXED}|{BODY})(?=(?P<end>["'`\s;,)}}\]&<|\\#]|$)))|{BODY}|{MIXED})""")      # the last two only pass by what is no value: otherwise "key=key=key=…?" takes hours
+ADDRESS = re.compile(r"""://(?P<who>[^][ "'`<>/:@?#\s]*):(?!\d{1,5}[?#]\w+=)(?P<body>[^][ "'`<>/@\s]{6,})@(?!sha256:)""")
+NO_PASSWORD = re.compile(r"[$%#\\]*[{(].*[)}]\w?|&lt;.*&gt;|[$]+(env:)?\w+|%+\w+%+|(%[a-z])+|[x*.]+|__.*__|(?-i:_*[A-Z]+\d{0,2}(_+([A-Z]+\d{0,2}|\d{1,2}))+_*)|[-_.!]*((my|your|the|some|test|db|user|app|super|top|root|admin|postgres|mysql|secret|pass|password|passwd|pwd|pw|пароль|example|change|me|here)[-_.!]*)+\d{0,3}", re.I)       # a variable, stars or words that stand for a password
+SAMPLE = re.compile("example|placeholder|dummy|change.?me|redacted|1234567|abcdefg|00000|chacha20|^sha[0-9]+-", re.I)
+NO_SECRET = re.compile("public|publish|pubkey|finger|fpr|recv|gpg_?keys?[^a-z]|sha[0-9]|digest|checksum", re.I)
+KIND = str.maketrans(dict.fromkeys(string.ascii_lowercase, "a") | dict.fromkeys(string.ascii_uppercase, "A") | dict.fromkeys(string.digits, "0"))
+
+
+def drawn(run):
+    """Is it drawn by lot, and not a name from the code? Then small letters, capitals and digits take turns all the time. In "ed25519PrivateKeyBytes" they do not."""
+    kinds = run.translate(KIND)
+    digits, capitals, turns = kinds.count("0"), kinds.count("A"), sum(a != b for a, b in zip(kinds, kinds[1:]))
+    mixed = capitals and "a" in kinds
+    return turns > (0.38 if mixed else 0.15) * len(run) and (2 < digits < len(run) - 2 or mixed and digits and capitals > 0.3 * len(run))
+
+
+def keys_in(m):
+    """What has to be covered in this match."""
+    body = m[m.lastgroup] if m.re is COUNTED else m["body"]
+    if not body:
+        return []
+    if m.re is PEM:                                               # its lines, all of one length, but not what stands around them: quotes, b"", k.append(…). If there is more of that, it is no key, but a test about its marks
+        parts = [(part, len(re.sub(r"\\u.{4}|\\/", "+", part))) for part in re.split(r"\\[nrt]|(?!\\/|\\u[0-9A-Fa-f]{4})[^A-Za-z0-9+/=]", body) if re.search("[A-Za-z0-9]", part)]
+        full = max((size for _, size in parts), default=0)
+        lines = [(part, size) for part, size in parts if size > 39 or size > 15 and (size == full or drawn(part))]
+        sure = len(set("".join(part for part, _ in lines))) > 23 and sum(size for _, size in lines) > max(39, sum(size for _, size in parts) / 2)
+        return [part for part, _ in lines] if sure else []
+    if m.re is ADDRESS:
+        if NO_PASSWORD.fullmatch(body) or body == m["who"]:
+            return []
+        return [f":{body}@" if len(body) < 8 or re.fullmatch(r"[A-Za-z_-]+|\d+", body) else body]       # an ordinary word or number is covered only here: elsewhere it is a part of the code
+    if SAMPLE.search(body):
+        return []
+    if m.re is COUNTED:
+        return [body] if len(set(body)) > 7 and re.search("[A-Z0-9]", body) else []
+    if m.re is KEY and not m["wordy"]:                            # not "ghp_import-2.1.0-py3-none-any.whl"
+        sure = len(set(body)) > 7 and any(re.search("[A-Z0-9]", run) for run in re.findall("[A-Za-z0-9]{8,}", body))
+        return [body.rstrip("=./~+-_")] if sure else []
+    if m.re is CALLED and m["name"]:
+        name = re.search(r"[\w-]*$", m.string[max(0, m.start() - 40):m.start()])[0] + m["name"]                  # the whole name: PUBLIC_KEY, keyFingerprint
+        if NO_SECRET.search(name) or not name.startswith("--") and not re.search(r"""[=:>(|?,]|\s["']$""", m["name"]):       # DROP FOREIGN KEY FK_8D93D649F5B7AF75
+            return []
+        named = name.rstrip()[-1] == "(" and not re.search("[!@$^*(]", body) or re.match(r"[A-Za-z_]+\.", body) or name[-1] in " \t{" and m["end"] in tuple(";,)}]") and re.fullmatch(r"[A-Za-z_]\w*", body) and len(re.findall(r"\d", body)) < 4
+        if name[-1] not in "\"'`" and named or re.match("0[xX](.{1,31}|.{40})$", body):                          # without quotes it may be a name from the code; and a number of less than 128 bits or an address in Ethereum is no key
+            return []
+    whole = re.fullmatch("(?=.*[a-z])(?=.*[A-Z])[A-Za-z0-9]{28,}", re.sub("[+/_-]|=+$", "", body))              # base64 is one string: "+", "/", "-" and "_" do not cut it
+    sure = any(map(drawn, re.findall("[A-Za-z0-9]{12,}|[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}", body))) or whole and (drawn(whole[0]) or m.re is KEY and len(set(whole[0])) > 23) or re.search("[!@$^*(]", body) and drawn(body)
+    return [re.sub("^0[xX]", "", body).strip("=./~+-_")] if sure else []
+
+
+def zeros(key, number):
+    """The same shape without the secret: a zero for every sign but those that hold the shape, and at the end the number, which tells one key from another."""
+    spot = r"%[0-9A-Fa-f]{2}|\\u[0-9A-Fa-f]{4}|(?<!\\)[^-_./+=~:@\\]"
+    rest = iter(str(number).zfill(len(re.findall(spot, key))))
+    return re.sub(spot, lambda m: next(rest), key)
+
+
+def ending(m):
+    """A private key whose long lines are covered, now with the short one at its end."""
+    head, zero, end = m[0].rpartition("0" * 8)
+    return head + zero + TAIL.sub(lambda t: t[1] + zeros(t[2], 0), end) if zero else m[0]
+
+
+class Keys:
+    """Keys and passwords that stand right in the code. The file stays in sight, only the key is covered, and in every other place where it stands as well."""
+
+    def __init__(self):
+        self.found = {}                                           # key: its turn and its number
+
+    def learn(self, text):
+        for pattern in (PEM, KEY, COUNTED, CALLED, ADDRESS):
+            for key in (key for m in pattern.finditer(text) for key in keys_in(m)):
+                self.found.setdefault(key, (pattern in (CALLED, ADDRESS), -len(key), len(self.found) + 1))
+
+    def cover(self, text):
+        for key in sorted(self.found, key=self.found.get):        # first those with a beginning that tells whose key it is, that stays; then the longest: one password may be the beginning of another
+            text = text.replace(key, zeros(key, self.found[key][2]))
+        return PEM.sub(ending, text)
+
+
 # ---------------------------------------------------------------- snapshots of the code
 
 GONE = f"0 {'0' * 40}\t"                          # with a name after it: this file is not there
@@ -154,11 +282,11 @@ class Shadow:
     """Keeps every state of the code in a git repository of its own. The .git of the project is only read."""
 
     def __init__(self, run):
-        self.run, self.root, self.git = run, Path(run.data["root"]), run.path / "shadow.git"
+        self.run, self.root, self.git, self.keys, self.studied = run, Path(run.data["root"]), run.path / "shadow.git", Keys(), []
 
-    def call(self, *arguments, tree=None, index=None, data=None, fault=""):
-        env = {"GIT_DIR": str(self.git), "GIT_WORK_TREE": str(tree or self.root), **({"GIT_INDEX_FILE": str(index)} if index else {})}
-        return out("git", *arguments, cwd=tree or self.root, env=env, data=data, fault=fault).strip("\n")
+    def call(self, *arguments, tree=None, index=None, data=None, fault="", nothing=0):
+        env = {"GIT_DIR": str(self.git), "GIT_WORK_TREE": str(tree or self.root), "LC_ALL": "C", **({"GIT_INDEX_FILE": str(index)} if index else {})}
+        return out("git", *arguments, cwd=tree or self.root, env=env, data=data, fault=fault, nothing=nothing).strip("\n")
 
     def create(self):
         out("git", "init", "-q", "--bare", str(self.git))
@@ -222,18 +350,53 @@ class Shadow:
         self.call("update-index", "-z", "--index-info", index=index, data="".join(row + "\0" for row in rows))
         return self.call("write-tree", index=index)
 
-    def open(self, tree):
-        """The same state the way a reviewer may see it: without closed files and without the author's reasons in the instructions."""
-        rows = {row.split("\t", 1)[1]: row.split("\t", 1)[0].split() for row in self.call("ls-tree", "-r", "-z", tree).split("\0") if row}      # name: mode, type, id
-        seen = set(self.visible(list(rows)))
-        changed = [GONE + n for n in rows if n not in seen]
-        for name in seen:
-            mode, _, blob = rows[name]
-            if name.rsplit("/", 1)[-1] in ("AGENTS.md", "CLAUDE.md") and mode != "120000":
-                text = out("git", "--git-dir", str(self.git), "cat-file", "blob", blob)
-                bare = without_reasons(text)
-                changed += [f"{mode} {self.call('hash-object', '-w', '--stdin', data=bare)}\t{name}"] if bare != text else []
-        return self.edit(tree, changed)
+    def rows(self, tree):
+        """Every file of this state: its mode, type and id."""
+        return {row.split("\t", 1)[1]: row.split("\t", 1)[0].split() for row in self.call("ls-tree", "-r", "-z", tree).split("\0") if row}
+
+    def text(self, blob):
+        return out("git", "--git-dir", str(self.git), "cat-file", "blob", blob)
+
+    def search(self, tree, *what, among=(), data=None):
+        return self.call("grep", "-a", "--no-color", "--no-recurse-submodules", *what, tree, "--", *(among if len(among) < 2000 else ()), data=data, nothing=1, fault="Поиск ключей в коде не получился")
+
+    def study(self, *trees):
+        """Learns the keys of the request, of these states and of all that this run has seen before: a key that had its name in the first round may stand without it in the third."""
+        data, request = self.run.data, self.run.path / "request.md"
+        self.keys.learn(data["where"] + "\n" + (request.read_text(encoding="utf-8") if request.exists() else ""))
+        data["studied"] = [t for t in dict.fromkeys([*data["studied"], data.get("before"), data.get("first"), *trees]) if t]
+        for tree in data["studied"]:
+            if tree not in self.studied:
+                among = [":(literal)" + n for n in self.names(self.studied[-1], tree)] if self.studied else []         # of every further state only what is new in it
+                self.studied.append(tree)
+                armored = [n.split(":", 1)[1] for n in self.search(tree, "-l", "-z", "-F", "-e", "PRIVATE KEY", among=among).split("\0") if n]
+                rows = self.rows(tree) if armored else {}
+                for part in (self.search(tree, "-h", "-E", "-e", HINT, among=among), *(self.text(rows[n][2]) for n in armored)):
+                    self.keys.learn(part)
+
+    def keyed(self, *trees):
+        """Files of these states, open to a reviewer, that have keys inside."""
+        self.study(*trees)
+        known = "\n".join(self.keys.found)
+        return {n for tree in trees if known for n in self.visible([n.split(":", 1)[1] for n in self.search(tree, "-l", "-z", "-F", "-f", "-", data=known).split("\0") if n])}
+
+    def open(self, *trees):
+        """The same states the way a reviewer may see them: without closed files, without the author's reasons in the instructions, with zeros in place of keys."""
+        self.study(*trees)
+        opened = []
+        for tree in trees:
+            rows, keyed = self.rows(tree), self.keyed(tree)
+            seen = set(self.visible(list(rows)))
+            changed = [GONE + n for n in rows if n not in seen]
+            for name in seen:
+                mode, _, blob = rows[name]
+                told = name.rsplit("/", 1)[-1] in ("AGENTS.md", "CLAUDE.md")
+                if (told or name in keyed) and mode != "120000":
+                    was = self.text(blob)
+                    safe = self.keys.cover(without_reasons(was) if told else was)
+                    changed += [f"{mode} {self.call('hash-object', '-w', '--stdin', data=safe)}\t{name}"] if safe != was else []
+            opened.append(self.edit(tree, changed))
+        return opened
 
     def export(self, tree, target):
         index = self.git / "export.index"
@@ -303,7 +466,7 @@ def plain(pattern):
 
 def empty():
     """What a run begins with. One that a former version has begun may lack some of it, and an update must not break it: it acts at once in all sessions."""
-    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": ""}
+    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": []}
 
 
 class Run:
@@ -413,6 +576,7 @@ def start(given):
     else:
         changed = sorted(n for n in everything if within(n, files))
         before = run.shadow.mix(now, None, changed)
+    keyed = sorted(run.shadow.keyed(before, now))
     shut, changed = [n for n in changed if n in everything and n not in seen], run.shadow.visible(changed)
     if not changed:
         shutil.rmtree(path)
@@ -424,7 +588,7 @@ def start(given):
     reasons = ["критичный проект"] * critical + [f"больше {SMALL} строк"] * (size > SMALL) + ["задето: " + ", ".join(delicate[:6])] * bool(delicate)
     coded = run.data["coded"]
     with run.change() as data:
-        data.update(before=before, first=now, snap=now, size=size, short=not reasons, shown=now, coded=coded)
+        data.update(before=before, first=now, snap=now, size=size, short=not reasons, shown=now, keyed=keyed, coded=coded)
     run.log(f"начало: {'цикл' if given.loop else 'один раз'}, {size} строк кода, файлов {len(changed)}, путь {'полный' if reasons else 'короткий'}")
 
     print(f"Запуск: {path}\nИзменение: {size} строк кода. Файлы: {brief(changed)}")
@@ -434,6 +598,8 @@ def start(given):
     outside = [n for n in run.shadow.loose if n in seen]
     if outside:
         print(f"Проверяющий увидит и то, чего нет в git: {listed(outside, path / 'outside.txt')}. Лишнее закрой: начни снова с --hide")
+    if keyed:
+        print(f"Внутри файлов есть ключи или пароли, вместо них проверяющий увидит нули: {listed(keyed, path / 'keys.txt')}. Загляни туда: пароль попроще скрипт мог не узнать, такой файл закрой целиком (начни снова с --hide)")
     marked = [n for n in run.shadow.still if (root / n).exists()]
     if marked:
         print(f"Помечены в git как неизменные, местных правок в них проверяющий не увидит: {brief(marked)}")
@@ -464,10 +630,13 @@ WIDE = "Ошибка была и до этого изменения — тоже
 NARROW = "Сообщай только об ошибках, которые внесло само изменение, и о тех, которые оно пыталось убрать и не убрало. Остальные ошибки вокруг, даже настоящие, здесь не нужны."
 
 
-def unseen(run, tree, *told):
-    """Files in this state of the code that nobody has been told about yet."""
-    known = {n for state in (run.data["shown"], *told) if state for n in run.shadow.files(state)}
-    return [n for n in run.shadow.visible(run.shadow.files(tree)) if n not in known]
+def unseen(run, tree, seen=False):
+    """What nobody has been told about yet in this state of the code: new files, and files where a key has appeared. "--seen" agrees to what was named the last time, not to what has come since."""
+    data, keyed = run.data, sorted(run.shadow.keyed(tree))
+    known = {n for state in (data["shown"], data["asked"] if seen else "") if state for n in run.shadow.files(state)}
+    fresh, inside = [n for n in run.shadow.visible(run.shadow.files(tree)) if n not in known], [n for n in keyed if n not in data["keyed"] + data["named"] * seen]
+    return " ".join([f"Появились новые файлы, и проверяющий их увидит: {listed(fresh, run.path / 'outside.txt')}."] * bool(fresh)
+                    + [f"Появились ключи или пароли внутри файлов: {listed(inside, run.path / 'keys.txt')}. Их заменят нули, но пароль попроще скрипт мог не узнать."] * bool(inside)), keyed
 
 
 def prepare(run, name, seen=False):
@@ -477,18 +646,22 @@ def prepare(run, name, seen=False):
     for wanted in ("request.md", "scenarios.md"):
         if not (run.path / wanted).exists() or not (run.path / wanted).read_text(encoding="utf-8").strip():
             fail(f"Нет файла {run.path}/{wanted}: запиши его до ревью.")
+    request = (run.path / "request.md").read_text(encoding="utf-8").strip()
     with run.change() as data:
         now = run.shadow.take()
-        fresh = unseen(run, now, *[data["asked"]] * seen)         # "--seen" agrees to what was named the last time, not to what has come since
-        data["asked" if fresh else "shown"] = now
+        fresh, keyed = unseen(run, now, seen)
+        data.update({"asked": now, "named": keyed} if fresh else {"shown": now, "keyed": keyed})
     if fresh:
-        fail(f"Появились новые файлы, и проверяющий их увидит: {listed(fresh, run.path / 'outside.txt')}. Посмотри, нет ли среди них личного, и повтори команду: лишнее закрой (--hide ШАБЛОН), остальное разреши показать (--seen).")
+        fail(f"{fresh} Посмотри, нет ли там личного, и повтори команду: лишнее закрой (--hide ШАБЛОН), остальное разреши показать (--seen).")
+    needed, megabytes = dependencies(run, now)
+    for path in (path for folder in needed for mask in ("*", "bin/*activate*") for path in (Path(data["root"]) / folder).glob(mask) if path.is_file() and not private(path)):
+        run.shadow.keys.learn(path.read_text(encoding="utf-8", errors="surrogateescape"))      # settings of an environment: pip.conf may hold the password of a private index, bin/activate somebody's variables
     with run.change() as data:
         last = [r["tree"] for r in data["reviews"] if r["round"] == run.round - 1]
         before = last[0] if last else data["before"]              # from the second round on only the fixes are looked at
         if not last and data["paths"]:                            # what somebody else has changed since the start is not ours either
             before = run.shadow.mix(before, now, [n for n in run.shadow.names(before, now) if not within(n, data["paths"])])
-        states = {"before": run.shadow.open(before), "after": run.shadow.open(now)}
+        states = dict(zip(("before", "after"), run.shadow.open(before, now)))
         if states["before"] == states["after"]:
             fail("Нет ни одного изменения, которое проверяющему можно видеть: смотреть нечего." + (" Закрой круг: close." if last else ""))
         data["prepared"][name] = now
@@ -506,14 +679,16 @@ def prepare(run, name, seen=False):
             run.shadow.export(tree, place)
             out("git", "add", "-A", "-f", cwd=place, env=env)
             out("git", "commit", "-q", "--allow-empty", "-m", title, cwd=place, env=env)
-        closed = len(run.shadow.files(now)) - len(run.shadow.files(states["after"]))
-    needed, megabytes = dependencies(run, now)
-    bring(Path(data["root"]), place, needed if megabytes <= COPY_LIMIT_MB else [], data["hide"])
+        closed = str(len(run.shadow.files(now)) - len(run.shadow.files(states["after"])))
+    keyed = run.shadow.keyed(before, now) | set(bring(Path(data["root"]), place, needed if megabytes <= COPY_LIMIT_MB else [], data["hide"], run.shadow.keys))
+    if keyed:
+        closed += f", скрыты ключи внутри: {listed(sorted(keyed), run.path / 'keys.txt')}"
     for folder in ("tmp", "home"):
         (place / ".reviewer" / folder).mkdir(parents=True, exist_ok=True)
-    text = (SKILL / "prompts/review.md").read_text(encoding="utf-8").replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", (run.path / "request.md").read_text(encoding="utf-8").strip())
+    text = (SKILL / "prompts/review.md").read_text(encoding="utf-8").replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", request)
     if megabytes > COPY_LIMIT_MB:
         text += f"\nЗависимости не скопированы ({megabytes} МБ), поэтому часть тестов может не запуститься: это не ошибка проекта.\n"
+    text = run.shadow.keys.cover(text)
     (run.path / f"task-{name}.md").write_text(text, encoding="utf-8")
     return place, text, now, closed
 
@@ -532,7 +707,7 @@ def dependencies(run, tree):
     return found, sum(int(row.split()[0]) for row in out("du", "-smD", *[str(root / n) for n in found], check=False).splitlines()) if found else 0
 
 
-def bring(root, place, folders, hide):
+def bring(root, place, folders, hide, keys):
     """Dependencies go into the copy as files, not as links: through a link a test could change the original. Keys stay out here too, and papers that lie next to the packages.
     Patterns of the project close its dumps in packages as well ("*.sql"), but not what packages live by: "data", "data/*" or "*.json"."""
     for folder in folders:
@@ -558,6 +733,12 @@ def bring(root, place, folders, hide):
                     text = path.read_bytes()
                     if b"\0" not in text and old.search(text):
                         path.write_bytes(old.sub(new, text))
+    held = [n for n in out("grep", "-rlaF", "--null", "-f", "-", "--", *folders, cwd=place, data="\n".join(keys.found), nothing=1, fault="Поиск ключей в зависимостях не получился").split("\0") if n] if folders and keys.found else []
+    for name in held:                                             # a package of our own may hold the same key as the project. Keys of other people are not looked for: they are public
+        path = place / name
+        path.chmod(path.stat().st_mode | 0o200)
+        path.write_bytes(keys.cover(path.read_bytes().decode("utf-8", "surrogateescape")).encode("utf-8", "surrogateescape"))
+    return held
 
 
 # ---------------------------------------------------------------- Codex
@@ -692,6 +873,7 @@ def review(run, seen):
         run.log(f"ревью не начато. {text}")
         sys.exit(code)
     place, task, tree, closed = prepare(run, "codex", seen)
+    print(f"Закрыто от проверяющего файлов: {closed}.", flush=True)
     began = time.time()
     result, commands, trouble = codex(run, place, task)
     remove(place)
@@ -704,7 +886,7 @@ def review(run, seen):
         run.log(f"ревью круга {run.round} не состоялось: {trouble[:200]}")
         fail(f"Ревью не состоялось, это не «ошибок нет». Причина: {trouble}\n{left}", code or (4 if "usage limit" in trouble.lower() else 3))
     record(run, tree, f"{MODEL}, {EFFORT}", len(result["findings"]))
-    print(f"Круг {run.round}, проверял {MODEL} ({EFFORT}): {(time.time() - began) / 60:.0f} мин, команд {commands}, закрыто от него файлов: {closed}.\n\n{text}\n\nПолностью: {run.path}/codex-{run.round}.json")
+    print(f"Круг {run.round}, проверял {MODEL} ({EFFORT}): {(time.time() - began) / 60:.0f} мин, команд {commands}.\n\n{text}\n\nПолностью: {run.path}/codex-{run.round}.json")
     remind(run)
 
 
@@ -785,7 +967,7 @@ def close(run, given):
     with run.change() as data:
         root, now = Path(data["root"]), run.shadow.take()
         reviews = lambda: [r for r in data["reviews"] if r["round"] == run.round]
-        looked = lambda: run.shadow.open(reviews()[0]["tree"]) == run.shadow.open(now)    # has a reviewer seen all that may be seen
+        looked = lambda: len(set(run.shadow.open(reviews()[0]["tree"], now))) == 1        # has a reviewer seen all that may be seen
         if data["rounds"] and not reviews():                      # nothing to look at in this round: then the one before it goes on
             data["rounds"].pop()
             if not looked():
@@ -813,12 +995,12 @@ def close(run, given):
         else:
             data["rounds"].append({"fixed": fixed, "scenarios": given.scenarios, "verdict": verdict})
             data["prepared"] = {}                                 # a copy of this round is no review of the next one
-        fresh = unseen(run, now) if verdict in ("ЕЩЁ КРУГ", "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ") else []
-        data["shown"] = now if fresh else data["shown"]           # told below, before the next review
+        fresh, keyed = unseen(run, now) if verdict in ("ЕЩЁ КРУГ", "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ") else ("", [])
+        data.update({"shown": now, "keyed": keyed} if fresh else {})      # told below, before the next review
     run.log(f"круг {number}: сценарии {given.scenarios}, исправлено: {', '.join(given.fixed) or 'ничего'}. {verdict}: {why}")
     print(f"{verdict}: {why}.\nИсправления добавили {grown} строк кода, вся задача {data['size']}.")
     if fresh:
-        print(f"Проверяющий увидит новые файлы: {listed(fresh, run.path / 'outside.txt')}. Лишнее закрой: --hide ШАБЛОН")
+        print(f"{fresh} Посмотри, нет ли там личного. Лишнее закрой: --hide ШАБЛОН")
 
 
 def widen(run, data, names):
@@ -837,6 +1019,7 @@ def snap(run, names):
         if not data["git"] and any((root / n).is_dir() for n in names):
             fail("Назови файлы по именам: папку без git целиком показывать нельзя.")
         data["snap"], new = widen(run, data, names)
+        run.shadow.study(data["snap"])
         for review in data["reviews"] if new else []:             # they were there before the fix: the next reviewer has to see only the fix
             review["tree"] = run.shadow.mix(review["tree"], data["snap"], new)
     print("Запомнено. Вернуть файл: undo")
