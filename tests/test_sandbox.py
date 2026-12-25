@@ -114,6 +114,24 @@ class Sandbox(Case):
                 self.assertNotIn("def total", said)
         self.assertFalse((self.box / "left.txt").exists())
 
+    def test_a_new_test_cannot_touch_what_is_not_of_the_project(self):
+        """The folder lies at home: temporary ones are open to it."""
+        home = tempfile.TemporaryDirectory(dir=Path.home(), prefix=".recheck-test-")
+        self.addCleanup(self.clean, home)
+        live = Path(home.name)
+        (live / "state.json").write_text("live")
+        self.put("test_app.py", "import shutil, tempfile, unittest\nfrom pathlib import Path\n\n\nclass Clean(unittest.TestCase):\n    def test_inside(self):\n        Path('own.txt').write_text('x')\n"
+                                "        with tempfile.TemporaryDirectory() as folder:\n            Path(folder, 'own.txt').write_text('x')\n\n"
+                                f"    def test_outside(self):\n        shutil.rmtree({str(live)!r})\n\n    def test_quiet(self):\n        shutil.rmtree({str(live)!r}, ignore_errors=True)\n\n"
+                                f"    def test_new_file_outside(self):\n        Path({str(live)!r}, 'new').write_text('x')\n")
+        self.env["RECHECK_CODEX"] = "codex"                       # the script finds it itself, and on Windows what npm has put in its place as well
+        run = self.start()
+        one = f"{PYTHON} -B -m unittest test_app.Clean."
+        for test, code in ((f"{one}test_inside", 0), (f"{one}test_outside", 1), (f"{one}test_quiet", 0), (f"{one}test_new_file_outside", 1), (f"{one}test_inside && {one}test_outside", 1)):
+            with self.subTest(test):
+                self.call("try", run, *([test] if "&&" in test else test.split()), code=code)
+                self.assertEqual([(p.name, p.read_text()) for p in live.iterdir()], [("state.json", "live")])
+
     def test_programs_work_inside(self):
         works = {"the tests of the project": 'cmd /d /c "python -B -m unittest 2>&1"' if WINDOWS else "python3 -B -m unittest 2>&1", "git": "git log --format=%s; git diff --stat HEAD~1 HEAD", "letters": f"{PYTHON} -c \"print('ёж')\""}
         if not WINDOWS or shutil.which("pwsh"):                   # the old PowerShell of Windows takes the letters of such a file for others

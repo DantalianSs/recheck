@@ -74,7 +74,7 @@ class Case(unittest.TestCase):
         self.root.mkdir(parents=True)
         self.fake.mkdir()
         self.plan()
-        self.env = {**os.environ, "RECHECK_STATE": str(self.box / "state"), "RECHECK_CODEX": str(HERE / "fake_codex.py"), "FAKE_DIR": str(self.fake), "PYTHONDONTWRITEBYTECODE": "1",
+        self.env = {**os.environ, "RECHECK_STATE": str(self.box / "state"), "RECHECK_CODEX": str(HERE / "fake_codex.py"), "FAKE_DIR": str(self.fake), "PYTHONDONTWRITEBYTECODE": "1", "CLAUDE_CODE_SESSION_ID": "", "CLAUDE_CONFIG_DIR": str(self.box / "claude"),
                     "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
         if WINDOWS:
             self.env["RECHECK_CODEX"] = npm(self.box / "npm", "codex", f"const p = require('child_process').spawnSync({json.dumps(sys.executable)}, [{json.dumps(self.env['RECHECK_CODEX'])}, ...process.argv.slice(2)], {{stdio: 'inherit'}}); process.exit(p.status);\n")
@@ -349,6 +349,23 @@ class Closed(Case):
             self.assertNotIn(name, seen["objects"])
         self.assertIn("scan [1].PDF", self.said)
         self.assertIn("ничего не закрыли, проверь написание: нетакого", self.said)
+
+    def test_everybody_is_asked_what_is_changed_outside_the_project(self):
+        """Nobody has found the test that wiped the folder of a running program until this was asked."""
+        self.project()
+        self.put("new.py")
+        run = self.start()
+        self.call("prepare", run, "opus")
+        for text in ((run / "task-opus.md").read_text(encoding="utf-8"), (SCRIPT.parents[1] / "prompts/judge-fixes.md").read_text(encoding="utf-8")):
+            self.assertRegex(text, r"[чЧ]то код и тесты меняют за пределами проекта")
+        self.call("review", run)
+        self.assertNotIn("Песочницы здесь нет", self.seen()["task"])
+        self.assertIn("Сети нет.", self.seen()["task"])
+        self.call("prepare", run, "builder")
+        for name in ("opus", "builder"):
+            self.assertNotRegex((run / f"task-{name}.md").read_text(encoding="utf-8"), "[Сс]ети нет")
+        for text in (*(run / f"task-{name}.md" for name in ("opus", "builder")), *(SCRIPT.parents[1] / f"prompts/judge-{name}.md" for name in ("triage", "plan", "fixes"))):
+            self.assertRegex(text.read_text(encoding="utf-8"), r"Песочницы здесь нет: .* прочитай, что они удаляют и меняют\..*всё равно назови")         # a warning in place of the question: then the reviewer took care of himself and named the dangerous test no more
 
     def test_a_document_that_is_checked_is_shown_and_the_other_records_are_not(self):
         records = {"docs/records/specs/T-1.md": "old rule\n", "docs/records/core.md": "why\n", "docs/plan.md": "why\n", ".env": "KEY=1\n"}
@@ -2332,7 +2349,171 @@ class Limits(Case):
         self.assertFalse((run / "copies/codex").exists())
 
 
+class Try(Case):
+    """A new test goes into the sandbox of Codex first."""
+
+    def test_the_command_is_passed_on_as_it_is(self):
+        self.project()
+        self.put("new.py")
+        run, show = self.start(), "import os, sys; print('at', os.path.samefile('.', sys.argv[2]), sys.argv[1:2], sys.argv[3:])"
+        for before in ((), ("--",)):
+            self.assertIn("at True ['-k'] ['--fixed', 'a b', '--']", self.call("try", run, *before, sys.executable, "-c", show, "-k", self.root, "--fixed", "a b", "--", cwd=self.box))
+
+    def test_its_code_comes_back_and_a_failure_is_explained(self):
+        self.project()
+        self.put("new.py")
+        run = self.start()
+        said = self.call("try", run, sys.executable, "-c", "raise SystemExit(7)", code=7)
+        self.assertRegex(said, r"Песочница, код 7\. Прочитай вывод\..*так и надо.*Команда не запустилась")          # one code says nothing about the reason
+        self.assertRegex(said, r"домашняя папка — посмотри, куда ведут .* и запусти как обычно")
+        self.assertIn("Назови команду", self.call("try", run, code=1))
+
+    def test_a_line_in_quotes_goes_inside_as_a_whole(self):
+        """Without the quotes the shell around takes everything after "&&" for itself, and it stands outside."""
+        self.project()
+        self.put("new.py")
+        said = self.call("try", self.start(), "echo one&& echo two&& exit 5", code=5)
+        self.assertRegex(said, r"(?s)one\s+two\s+Песочница, код 5\..*составную дай одной строкой в кавычках")
+
+    def test_a_pass_is_no_leave_to_run_it_as_usual(self):
+        """The error of a deletion that is not allowed is often swallowed: then the test passes inside and wipes a real folder outside."""
+        self.project()
+        self.put("new.py")
+        self.assertRegex(self.call("try", self.start(), sys.executable, "-c", "print(1)"), r"Песочница, код 0\..*глотает.*До первого обычного запуска посмотри")
+
+    def test_without_codex_it_says_what_to_do(self):
+        self.project()
+        self.put("new.py")
+        run = self.start()
+        self.env["RECHECK_CODEX"] = str(self.box / "nowhere")
+        self.assertIn("Песочница Codex не запускается", self.call("try", run, sys.executable, "-c", "print(1)", code=1))
+
+
 class Memory(Case):
+    SQUEEZED = {"type": "system", "subtype": "compact_boundary"}
+
+    def talk(self, *lines, name="one"):
+        """The file where Claude Code keeps a conversation: it only grows."""
+        file = self.box / "claude/projects/some-project" / f"{name}.jsonl"
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with file.open("a", encoding="utf-8") as talk:
+            talk.write("".join(json.dumps(line, separators=(",", ":"), ensure_ascii=False) + "\n" for line in lines))
+        self.env["CLAUDE_CODE_SESSION_ID"] = name
+
+    def run_by_claude(self, command):
+        return {"type": "assistant", "message": {"content": [{"type": "tool_use", "input": {"command": command}}]}}
+
+    def shown(self, text):
+        return {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
+
+    def test_after_a_compaction_the_page_is_named_until_it_is_read(self):
+        self.project()
+        self.put("new.py")
+        self.talk(self.SQUEEZED)                                  # before the run: its pages had not been read yet
+        run = self.start()
+        self.assertNotIn("сжали", self.call("review", run))
+        self.talk({"type": "user", "message": {"content": json.dumps(self.SQUEEZED, separators=(",", ":"))}})          # somebody only speaks about it
+        self.assertNotIn("сжали", self.call("snap", run))
+        self.talk(self.SQUEEZED, {"type": "user", "message": {"content": "cat stages/3-fix.md"}})
+        words = {"type": "assistant", "message": {"content": [{"type": "text", "text": "Читаю /skill/stages/3-fix.md"}], "stop_reason": "tool_use"}}
+        for line in (words, *map(self.run_by_claude, ("git add skill/stages/3-fix.md", "grep -n x /skill/stages/*.md")), *map(self.shown, ("## Этап 1. Что и кто читает", "# Этап 1. Перенос базы"))):          # none of these is the page
+            self.assertRegex(self.call("cause", run, "--place", "app.py::total", "--what", "w"), r"Разговор сжали.*/stages/2-triage\.md или .*/stages/3-fix\.md\.\n", line)
+            self.talk(line)
+        self.assertIn("сжали", self.call("diff", run))
+        for page in ("1-review", "2-triage", "3-fix", "4-finish"):          # as "cat" shows it, and as Read does
+            text = (SCRIPT.parents[1] / f"stages/{page}.md").read_text(encoding="utf-8")
+            for shown in (text, "     1\t" + text):
+                self.talk(self.SQUEEZED, self.shown(shown))
+                self.assertNotIn("сжали", self.call("diff", run), page)
+
+    def test_the_reminder_does_not_get_into_the_answer_of_a_command(self):
+        """The answer is often cut with "tail" or thrown away."""
+        self.project()
+        self.put("new.py")
+        self.talk()
+        run = self.start()
+        self.talk(self.SQUEEZED)
+        done = subprocess.run([sys.executable, str(SCRIPT), "diff", str(run)], cwd=self.root, env=self.env, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual((done.returncode, done.stdout.strip(), done.stderr.count("Разговор сжали")), (0, "", 1))
+
+    def test_another_conversation_is_told_to_read_the_rules(self):
+        self.project()
+        self.put("new.py")
+        self.talk()
+        run = self.start()
+        self.talk({"type": "user", "message": {"content": "go on"}}, name="two")
+        for _ in range(2):
+            self.assertRegex(self.call("snap", run), r"начинал другой разговор.*/SKILL\.md и файл своего этапа: .*/stages/1-review\.md\.\n")
+        self.talk(self.shown("# Этап 1. Ревью"), name="two")
+        self.assertNotIn("разговор", self.call("snap", run))
+        self.talk(self.SQUEEZED, name="two")
+        self.assertIn("Разговор сжали", self.call("snap", run))
+
+    def test_a_run_of_a_former_version_and_a_missing_conversation_are_no_compaction(self):
+        self.project()
+        self.put("new.py")
+        run = self.start()                                        # not under Claude Code
+        self.talk(self.SQUEEZED)
+        self.assertNotIn("разговор", self.call("snap", run).lower())
+        self.talk(self.SQUEEZED)
+        self.assertIn("Разговор сжали", self.call("snap", run))
+        self.env["CLAUDE_CODE_SESSION_ID"] = "../one"
+        self.assertNotIn("разговор", self.call("snap", run).lower())
+
+    def test_a_conversation_that_cannot_be_read_stops_nothing(self):
+        self.project()
+        self.put("new.py")
+        self.talk()
+        run = self.start()
+        self.talk(self.SQUEEZED)
+        self.closed_to_everybody(self.box / "claude/projects/some-project/one.jsonl")
+        self.assertNotIn("разговор", self.call("snap", run).lower())
+
+    def test_status_names_the_page_of_the_present_stage(self):
+        now = lambda: re.findall(r"stages/([\w-]+)\.md", self.call("status", run).split("\n\n")[0])
+        self.project()
+        self.put("new.py")
+        run = self.start("--loop")
+        pages = [now()]
+        self.call("review", run)
+        pages.append(now())
+        self.put("app.py", "def total(a):\n    return sum(a) + 1\n")
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total")
+        pages.append(now())
+        self.call("review", run)
+        pages.append(now())
+        self.call("close", run, "--scenarios", "1/1")
+        pages.append(now())
+        self.assertEqual(pages, [["1-review"], ["2-triage", "3-fix"], ["4-finish", "1-review"], ["2-triage", "3-fix"], ["4-finish"]])
+        self.commit()
+        self.put("docs/spec.md", "rule\n")
+        run = self.start()
+        self.assertEqual(now(), ["1-review", "text"])
+
+    def test_a_look_that_is_not_complete_leaves_the_first_page(self):
+        """What "close" would not take is no end of a review."""
+        now = lambda: re.findall(r"stages/([\w-]+)\.md", self.call("status", run).split("\n\n")[0])
+        self.project(critical="да")
+        self.put("new.py")
+        run = self.start("--loop")
+        self.call("review", run)
+        self.assertEqual(now(), ["1-review"])
+        self.assertIn("смотрит и свежий Opus", self.call("close", run, "--scenarios", "1/1", code=1))
+        self.call("prepare", run, "opus")
+        self.call("reviewed", run, "opus", "--findings", "0")
+        self.assertEqual(now(), ["2-triage", "3-fix"])
+        run = self.start("--loop")                                # Codex still looks, or it cannot, and then somebody else has to
+        self.call("prepare", run, "opus")
+        self.call("reviewed", run, "opus", "--findings", "0")
+        self.assertEqual(now(), ["1-review", "2-triage", "3-fix"])
+        self.commit()
+        self.put("app.py", "def total(a):\n    return sum(a) + 2\n")
+        self.put("docs/spec.md", "rule\n")
+        run = self.start()
+        self.call("prepare", run, "builder")
+        self.call("reviewed", run, "builder", "--findings", "0")
+        self.assertEqual(now(), ["1-review"])
+
     def test_the_last_look_is_no_round_for_what_was_dropped(self):
         self.project()
         self.put("new.py")

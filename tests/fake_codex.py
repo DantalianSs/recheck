@@ -23,6 +23,8 @@ if sys.argv[1] == "app-server":
     # Both answers in one piece, the way the real one sometimes sends them.
     os.write(1, (json.dumps({"id": 1, "result": {}}) + "\n" + json.dumps({"id": 2, "result": answer}) + "\n").encode())
     time.sleep(30)
+elif sys.argv[1:4] == ["sandbox", "-P", ":workspace"]:             # a new test runs in it for the first time
+    sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:], cwd=sys.argv[sys.argv.index("-C") + 1]).returncode)
 elif sys.argv[1] == "sandbox":                                      # Windows looks through it before the code is shown
     file, place, said = Path(sys.argv[-1]), Path(sys.argv[sys.argv.index("-C") + 1]), plan.get("sandbox", "")
     if "git" in sys.argv:

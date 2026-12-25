@@ -7,6 +7,7 @@
   recheck.py reviewed RUN NAME --findings N           that reviewer has finished: count it as a review of this round
   recheck.py snap RUN [FILE...]    remember the code before a fix; without git name the files that are about to change
   recheck.py undo RUN FILE...      put these files back as they were at the last snap; what lay there before stays in RUN/undone
+  recheck.py try RUN COMMAND...    run a new test in the sandbox of Codex: it writes only into the project and into temporary folders
   recheck.py reject RUN --place P --what W --why Y    remember a dropped finding for three rounds
   recheck.py cause RUN --place P --what W             remember a proven cause, to notice the same mistake next time
   recheck.py diff RUN              all fixes since the start
@@ -16,7 +17,7 @@
   recheck.py finish RUN [--unseen WHY]       delete the copies and the trial files, keep the log; refuses while there is code that only its author has seen
 
 The project itself is only read, except for "undo". Everything is kept in ~/.local/state/recheck, outside the project.
-Exit codes: 0 fine, 1 mistake in the call, 3 the review did not happen, 4 the five-hour limit is used up, 5 the weekly one.
+Exit codes: 0 fine, 1 mistake in the call, 3 the review did not happen, 4 the five-hour limit is used up, 5 the weekly one. "try" gives back the code of its command.
 """
 import argparse
 import bisect
@@ -76,6 +77,7 @@ BUILDER = "builder"      # who reads a text as somebody who acts by it; the name
 LAST = "ПОСЛЕДНИЙ ВЗГЛЯД"       # the rounds are over, but nobody has seen the last fixes yet
 SHOW = "Покажи их второму судье (stages/4-finish.md, «Последний взгляд»). То, что он найдёт, не чини, а назови в отчёте"
 OVER = ("ГОТОВО", "СТОП", LAST)
+COMPACTED = b'"subtype":"compact_boundary"'       # the mark that Claude Code leaves in the file of a conversation
 COPY_LIMIT_MB = 2000     # more dependencies than this are not copied
 BIG = 1_000_000          # bytes: a file outside git that is larger is a dump, not code
 
@@ -667,7 +669,7 @@ def plain(pattern):
 
 def empty():
     """What a run begins with. One that a former version has begun may lack some of it, and an update must not break it: it acts at once in all sessions."""
-    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": "", "open": [], "others": [], "text": False}
+    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": "", "open": [], "others": [], "text": False, "talk": {}}
 
 
 @contextlib.contextmanager
@@ -781,7 +783,7 @@ def start(given):
     (path / "tmp").mkdir()
     hide = [p for p in map(plain, [*about(known, "Закрыть от проверяющего").split(","), *given.hide]) if p]
     write(path / "run.json", {**empty(), "root": str(root), "mode": "loop" if given.loop else "once", "critical": critical, "where": where, "hide": hide,
-                              "git": bool(top), "scope": ["."] if top else [":(literal)" + n for n in files], "paths": paths, "open": opened})
+                              "git": bool(top), "scope": ["."] if top else [":(literal)" + n for n in files], "paths": paths, "open": opened, "talk": talk()[1]})
     run = Run(path)
     run.shadow.create()
     now, others = run.shadow.take(), []
@@ -931,7 +933,11 @@ def prepare(run, name, seen=False, urgent=""):
         closed += f", скрыты ключи внутри: {listed(sorted(keyed), run.path / 'keys.txt')}"
     for folder in ("tmp", "home"):
         (place / ".reviewer" / folder).mkdir(parents=True, exist_ok=True)
-    text = (SKILL / f"prompts/{'text' if data['text'] or name == BUILDER else 'review'}.md").read_text(encoding="utf-8").replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", request)
+    text = (SKILL / f"prompts/{'text' if data['text'] or name == BUILDER else 'review'}.md").read_text(encoding="utf-8")
+    if name != "codex":                                           # a helper of Claude: nothing holds it but words
+        text = re.sub(r"[.,] [Сс]ети нет\.", ".", text) + ("\n## Где ты работаешь\n\nПесочницы здесь нет: домашняя папка, службы, базы и сеть настоящие. Прежде чем запускать тест или команду, прочитай, что они удаляют и меняют. "
+                                                          "То, что испортит настоящее, запускай только с подставными папками и всё равно назови: у разработчика они настоящие.\n")
+    text = text.replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", request)
     if megabytes > COPY_LIMIT_MB:
         text += f"\nЗависимости не скопированы ({megabytes} МБ), поэтому часть тестов может не запуститься: это не ошибка проекта.\n"
     if WINDOWS:
@@ -1378,6 +1384,61 @@ def still_open(run):
         fail("Круги закончены. Новый запуск только по просьбе пользователя: start")
 
 
+def counted(run):
+    """The looks of this round that count, a builder reads only the text, and whether two are due at once."""
+    data = run.data
+    return [r for r in data["reviews"] if r["round"] == run.round and (data["text"] or r["by"] != BUILDER)], data["mode"] == "loop" and run.round == 1 and (data["critical"] or data["text"])
+
+
+def lacking(run):
+    """Why this round cannot be closed yet. Nothing to say when it can."""
+    mine, two = counted(run)
+    if not mine:
+        return "В этом круге ещё не было ревью." + " Строитель читал только текст, код посмотреть тоже надо." * any(r["round"] == run.round for r in run.data["reviews"])
+    if two and all(r["by"].startswith(MODEL) for r in mine):
+        return f"{'Это текст: в первом круге кроме Codex его читает строитель' if run.data['text'] else 'Проект критичный: в первом круге кроме Codex смотрит и свежий Opus'}. Сначала prepare и reviewed."
+    return ""
+
+
+def stage(run):
+    """The page of the skill that says what to do now. Only Claude knows whether it still sorts the findings or already repairs, and whether Codex can look at all: then more than one is named."""
+    mine, two = counted(run)
+    pages = ["4-finish"] if over(run) else ["4-finish"] * bool(run.data["rounds"]) + ["1-review"] if lacking(run) else ["1-review"] * (two and len(mine) == 1) + ["2-triage", "3-fix"]
+    page = lambda name: f"{SKILL.as_posix()}/stages/{name}.md"
+    return " или ".join(map(page, pages)) + f", и ещё {page('text')}" * bool(run.data["text"])
+
+
+def talk():
+    """The file where Claude Code keeps the conversation that runs this command. In another program there is none."""
+    name = os.environ.get("CLAUDE_CODE_SESSION_ID") or ""
+    with contextlib.suppress(OSError):                            # a reminder is no reason to stop a command
+        for file in (Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "projects").glob(f"*/{name}.jsonl") if re.fullmatch(r"[\w-]+", name) else ():
+            with file.open("rb"):
+                return file, {"id": name, "size": file.stat().st_size}
+    return None, {}
+
+
+def reread(run):
+    """A compaction takes away the pages of the skill that Claude has read, and half of the time it goes on without them. So every command says it until they are read again.
+    Only the marks are looked for: nothing of the conversation is kept or shown."""
+    file, now = talk()
+    if not file:
+        return
+    was = run.data["talk"] or now
+    lost = other = was["id"] != now["id"]
+    titles = [page.read_bytes().splitlines()[0] for page in (SKILL / "stages").glob("[1-4]-*.md")]
+    with file.open("rb") as conversation:
+        conversation.seek(0 if other else was["size"])
+        for line in conversation:
+            lost = COMPACTED in line or lost and not any(title in line for title in titles)
+    if not lost:
+        with run.change() as data:
+            data["talk"] = now
+    else:                                                         # not into stdout: that is often cut with "tail"
+        print(f"Эту проверку начинал другой разговор, её правил здесь нет. Прежде чем продолжать, прочитай {SKILL.as_posix()}/SKILL.md и файл своего этапа: {stage(run)}." if other else
+              f"Разговор сжали, и правила этапа из него выпали. Прежде чем продолжать, прочитай заново файл своего этапа: {stage(run)}.", file=sys.stderr, flush=True)
+
+
 def show(result):
     rows = []
     for n, f in enumerate(result["findings"], 1):
@@ -1478,11 +1539,9 @@ def close(run, given):
             data["rounds"].pop()
             if not looked():
                 fail("В этом круге ещё не было ревью.")
-        number, mine = run.round, [r for r in reviews() if data["text"] or r["by"] != BUILDER]
-        if not mine:
-            fail("В этом круге ещё не было ревью." + " Строитель читал только текст, код посмотреть тоже надо." * bool(reviews()))
-        if (data["critical"] or data["text"]) and data["mode"] == "loop" and number == 1 and all(r["by"].startswith(MODEL) for r in mine):
-            fail(f"{'Это текст: в первом круге кроме Codex его читает строитель' if data['text'] else 'Проект критичный: в первом круге кроме Codex смотрит и свежий Opus'}. Сначала prepare и reviewed.")
+        if trouble := lacking(run):
+            fail(trouble)
+        number, mine = run.round, counted(run)[0]
         were = run.shadow.files(mine[0]["tree"])
         given.fixed = ["::".join([inside(root, place.split("::")[0], were), *place.split("::")[1:]]) for place in given.fixed]
         if not data["git"]:                                       # not named before the fix: from now on it is seen
@@ -1561,6 +1620,21 @@ def undo(run, names):
     print(f"{said[0].upper()}{said[1:]}. То, что лежало на их месте: {aside.as_posix()}")
 
 
+def attempt(run, command):
+    """A new test may delete or overwrite something real: it is only as careful as its author. Here it writes into the project and into temporary folders, and reaches neither the network nor the programs that are running."""
+    if not command:
+        fail("Назови команду: try RUN КОМАНДА")
+    shell = [] if len(command) > 1 else ["cmd", "/d", "/c"] if WINDOWS else ["sh", "-c"]          # one line in quotes: "a && b"
+    try:
+        code = subprocess.run([*program(), "sandbox", "-P", ":workspace", *(("-c", 'windows.sandbox="mxc"') if WINDOWS else ()), "-C", run.data["root"], "--", *shell, *command], stdin=subprocess.DEVNULL).returncode
+    except OSError as error:
+        fail(f"Песочница Codex не запускается: {error}. Посмотри сам, что тест удаляет и пишет за пределами проекта, и запусти его как обычно.")
+    print(f"Песочница, код {code}. " + ("Прочитай вывод. Тест упал на своей проверке — так и надо, пока поломка не исправлена. Упал на удалении или записи за пределами проекта — подмени в тесте настоящую папку, базу или службу. "
+          "Ему нужны сеть, свой сервер, .git или домашняя папка — посмотри, куда ведут его удаления и записи, и запусти как обычно. Команда не запустилась — поправь её, составную дай одной строкой в кавычках." if code else
+          "Ошибку, которую код сам глотает, она не показывает. До первого обычного запуска посмотри, куда ведут удаления и записи теста и кода под ним: настоящую папку, базу или службу подмени в тесте."), file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
 def finish(run, why):
     fresh = unlooked(run, run.shadow.take(), end=True) if run.shadow.git.exists() and Path(run.data["root"]).is_dir() else []
     if fresh and not why:
@@ -1575,7 +1649,7 @@ def status(run):
     data = run.data
     print(f"{'Цикл' if data['mode'] == 'loop' else 'Один раз'}, путь {route(data)}{', проект критичный' if data['critical'] else ''}. Проект: {data['root']}")
     looks = sum(r["round"] == run.round for r in data["reviews"])
-    print((f"Круги закончены: {data['rounds'][-1]['verdict']}. Взглядов после этого: {looks}." if over(run) else f"Открыт круг {run.round}, ревью в нём: {looks}.") + f"\n\n{(run.path / 'log.md').read_text(encoding='utf-8')}")
+    print((f"Круги закончены: {data['rounds'][-1]['verdict']}. Взглядов после этого: {looks}." if over(run) else f"Открыт круг {run.round}, ревью в нём: {looks}.") + f" Что делать сейчас: {stage(run)}\n\n{(run.path / 'log.md').read_text(encoding='utf-8')}")
     for name in ("request.md", "scenarios.md"):
         if (run.path / name).exists():
             print(f"--- {name}\n{(run.path / name).read_text(encoding='utf-8').strip()}\n")
@@ -1591,7 +1665,7 @@ def main():
     p.add_argument("--files", nargs="+", action="extend")
     p.add_argument("--open", nargs="+", action="extend")
     p.add_argument("--hide", nargs="+", action="extend", default=[])
-    p = {name: commands.add_parser(name) for name in ("review", "prepare", "reviewed", "snap", "undo", "reject", "cause", "diff", "close", "status", "finish")}
+    p = {name: commands.add_parser(name) for name in ("review", "prepare", "reviewed", "snap", "undo", "try", "reject", "cause", "diff", "close", "status", "finish")}
     for one in p.values():
         one.add_argument("run")
     for name in ("prepare", "reviewed"):
@@ -1604,6 +1678,7 @@ def main():
     p["reviewed"].add_argument("--findings", type=int, required=True)
     p["snap"].add_argument("file", nargs="*")
     p["undo"].add_argument("file", nargs="+")
+    p["try"].add_argument("words", nargs=argparse.REMAINDER)
     for name, wanted in (("reject", ("place", "what", "why")), ("cause", ("place", "what"))):
         for word in wanted:
             p[name].add_argument("--" + word, required=True)
@@ -1625,6 +1700,7 @@ def main():
         print(text)
         sys.exit(code)
     run = Run(given.run)
+    reread(run)
     if getattr(given, "hide", None):
         with run.change() as data:
             data["hide"] += [p for p in map(plain, given.hide) if p]
@@ -1647,6 +1723,8 @@ def main():
         snap(run, given.file)
     elif given.command == "undo":
         undo(run, given.file)
+    elif given.command == "try":
+        attempt(run, given.words[given.words[:1] == ["--"]:])
     elif given.command == "reject":
         remember(run, "rejected.json", {"place": given.place, "what": given.what, "why": given.why, "left": REJECT_ROUNDS})
         run.log(f"отброшено: {given.place}: {given.what}. Причина: {given.why}")
