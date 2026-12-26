@@ -23,7 +23,7 @@
 
 1. `recheck prepare RUN fixes`.
 2. Напиши `RUN/judge-fixes.md`: просьба пользователя, сценарии, причины. Как чинил и почему, не пиши.
-3. Агент `general-purpose`, `model: opus`, `effort: high`. Задание: «Прочитай <навык>/prompts/judge-fixes.md и выполни. Материалы: RUN/judge-fixes.md. Копия проекта: КОПИЯ».
+3. Агент того типа, который назвал `prepare`, `model: opus`, `effort: high`. Задание: «Прочитай RUN/task-fixes.md и выполни. Материалы: RUN/judge-fixes.md. Копия проекта: КОПИЯ».
 4. `recheck reviewed RUN fixes --findings ЧИСЛО`.
 
 ## 2. Последний взгляд

@@ -20,9 +20,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-WINDOWS, MAC = os.name == "nt", sys.platform == "darwin"
+WINDOWS, MAC, LINUX = os.name == "nt", sys.platform == "darwin", sys.platform.startswith("linux")
 BIN = "Scripts" if WINDOWS else "bin"             # where an environment of Python keeps its programs
 HERE = Path(__file__).resolve().parent
+for variable in subprocess.run(["git", "rev-parse", "--local-env-vars"], capture_output=True, text=True).stdout.split():
+    os.environ.pop(variable, None)                # in a hook of git they name the project itself, and every git command of the tests would go there
 SCRIPT = HERE.parent / "skill/scripts/recheck.py"
 PROFILE = """# Project
 
@@ -143,6 +145,13 @@ class Case(unittest.TestCase):
         (run / "request.md").write_text("Посчитай сумму")
         (run / "scenarios.md").write_text("1. сумма двух чисел")
         return run
+
+    def settle(self):
+        """The skill and its helper as README puts them into Claude Code."""
+        for name, target in (("skills/recheck", SCRIPT.parents[1]), ("agents/recheck-judge.md", SCRIPT.parents[1] / "agents/recheck-judge.md")):
+            (self.box / "claude" / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.box / "claude" / name).unlink(missing_ok=True)
+            (self.box / "claude" / name).symlink_to(target)
 
     def seen(self):
         """What the last reviewer was shown."""
@@ -850,6 +859,29 @@ class Closed(Case):
                 self.assertEqual(self.tools(home, os.path.dirname(name)), expected)
 
     @unittest.skipIf(WINDOWS, "programs lie in other places there")
+    def test_settings_with_a_token_are_closed_in_the_folder_of_a_program(self):
+        """npm, pip and conda keep the sign-in to a private registry in the folder of the program itself, when it is set for all projects."""
+        node, conda, pyenv = ".nvm/versions/node/v1/", "miniconda3/", ".pyenv/"
+        for top, program, beside, expected in ((node, "bin/node", ("lib/node_modules/npm/index.js", "etc/npmrc"), ("bin", "lib")), (node, "bin/node", ("lib/node_modules/npm/index.js", "etc/npmrc", "etc/fonts/a.conf", "README.md"), ("README.md", "bin", "etc/fonts", "lib")),
+                                               (node, "bin/node", ("lib/node_modules/npm/index.js", "etc/fonts/a.conf"), ("",)),
+                                               (conda, "bin/python3", ("lib/python3.12/os.py", "etc/fonts/a.conf", "pip.conf", ".condarc", "condarc.d/own.yml"), ("bin", "etc", "lib")),
+                                               (conda, "bin/python3", ("lib/python3.12/os.py", "envs/a/.condarc", "envs/a/bin/x", "envs/b/bin/y"), ("bin", "envs/a/bin", "envs/b", "lib")),
+                                               (pyenv, "shims/python3", ("libexec/pyenv", "versions/3.12/pip.conf", "versions/3.12/bin/python3"), ("libexec", "shims", "versions/3.12/bin"))):
+            with self.subTest(beside=beside):
+                home = self.box / f"home{len(list(self.box.iterdir()))}"
+                self.program(home, top + program, *(top + one for one in beside))
+                self.assertEqual(self.tools(home, os.path.dirname(top + program)), [f"/{top}{part}".rstrip("/") for part in expected])
+
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
+    def test_a_link_in_the_folder_of_a_program_opens_nothing_else(self):
+        """The sandbox opens what lies behind a link. When the folder is given as a whole, a link in it opens nothing, so it must not either when its parts are given one by one."""
+        home, node = self.box / "home", ".nvm/versions/node/v1/"
+        self.program(home, node + "bin/node", node + "lib/node_modules/npm/index.js", node + "etc/npmrc", node + "etc/fonts/a.conf", "private/key")
+        for name, target in (("lib64", "lib"), ("fonts", "etc/fonts"), ("out", home / "private"), ("one", home / "private/key"), ("again", "etc"), ("token", "etc/npmrc"), ("etc/up", home / "private"), ("pip.conf", "pip.conf"), ("gone", "nothing")):
+            (home / node / name).symlink_to(target)
+        self.assertEqual(self.tools(home, node + "bin"), [f"/{node}{part}" for part in ("bin", "etc/fonts", "fonts", "lib", "lib64")])
+
+    @unittest.skipIf(WINDOWS, "programs lie in other places there")
     def test_a_folder_with_other_things_is_no_program(self):
         """Whatever lies in it: the top of the disk has a lib/python3 too."""
         self.program(self.box, "all/bin/deno", "all/lib/python3.12/os.py", "all/home/.ssh/id")
@@ -1292,6 +1324,40 @@ class Keys(Case):
 
 
 class Safe(Case):
+    def test_clearing_the_copies_does_not_follow_a_link(self):
+        """A helper without a fence may have left one there, and behind it lies what is not ours."""
+        self.project()
+        self.put("new.py")
+        for name, *command in (("copies/some", "finish", "--unseen", "a test"), ("copies", "finish", "--unseen", "a test"), ("copies", "prepare", "opus"), ("copies", "reviewed", "opus", "--findings", "0")):
+            with self.subTest(name, command=command[0]):
+                away = Path(tempfile.mkdtemp(dir=self.box))
+                (away / "opus").mkdir()
+                for file in ("f", "opus/f"):
+                    (away / file).write_text("real")
+                (away / "f").chmod(0o400)
+                run = self.start()
+                if command[0] == "reviewed":
+                    self.call("prepare", run, "opus")
+                    (run / "copies").rename(run / "were")
+                (run / name).parent.mkdir(exist_ok=True)
+                link(run / name, away)
+                self.call(command[0], run, *command[1:])
+                self.assertEqual([(away / file).read_text() for file in ("f", "opus/f")], ["real", "real"])
+                self.assertFalse((away / "f").stat().st_mode & 0o200)
+                (away / "f").chmod(0o600)
+
+    def test_what_is_written_beside_a_copy_lands_in_no_file_of_others(self):
+        self.project()
+        self.put("new.py")
+        (self.box / "real").write_text("real")
+        for join in (os.link, os.symlink)[:1 if WINDOWS else 2]:          # there a real link needs rights that not everybody has
+            with self.subTest(join.__name__):
+                run = self.start()
+                (run / "copies").mkdir()
+                join(self.box / "real", run / "copies/opus.json")
+                self.call("prepare", run, "opus")
+                self.assertEqual((self.box / "real").read_text(), "real")
+
     def test_the_project_git_is_only_read(self):
         self.project()
         self.put("staged.py")
@@ -2469,6 +2535,203 @@ class Try(Case):
         run = self.start()
         self.env["RECHECK_CODEX"] = str(self.box / "nowhere")
         self.assertIn("Песочница Codex не запускается", self.call("try", run, sys.executable, "-c", "print(1)", code=1))
+
+
+class Fence(Case):
+    """The commands of a helper of Claude go only through the sandbox of Codex. That it holds is checked with the real one: test_sandbox.py."""
+    AGENT, HERE = SCRIPT.parents[1] / "agents/recheck-judge.md", LINUX and os.access("/tmp", os.W_OK)         # inside of a fence nobody can put up another one
+
+    def prepared(self, name="opus", *more):
+        """What prepare says about the helper, and what the helper reads."""
+        run = self.start()
+        self.addCleanup(shutil.rmtree, script().box.near(run / "copies" / name), ignore_errors=True)          # it lies in /tmp, not in the folder of the test
+        said = self.call("prepare", run, name, *more)
+        return next(line for line in said.splitlines() if line.startswith("Помощник: ")), (run / f"task-{name}.md").read_text(encoding="utf-8"), run
+
+    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    def test_the_helper_is_named_and_his_task_says_how_to_write_commands(self):
+        self.project()
+        self.put("new.py")
+        self.settle()
+        for name, words in (("opus", "Проведи независимое ревью"), ("builder", "Завтра ты один"), ("judge", "Ты проверяешь выводы"), ("plan", "Ты проверяешь план"), ("fixes", "Ты проверяешь исправления"), ("plan2", "Ты проверяешь план")):
+            with self.subTest(name):
+                said, task, run = self.prepared(name)
+                self.assertEqual(said, "Помощник: агент типа recheck-judge, его команды пишут только в копию")
+                self.assertTrue(task.startswith(words), task[:80])
+                self.assertIn(f"python3 {SCRIPT.with_name('box.py')} {run}/copies/{name} <<'END'\nКОМАНДЫ\nEND\n", task)
+                self.assertRegex(task, r"у разработчика ограды нет: что там удаляется или меняется, назови\.(?s:.*)Сеть открыта, .* настоящие\..* всё равно назови")
+                self.assertNotRegex(task, "Песочницы здесь нет|[Сс]ети нет")
+                self.assertNotIn("без ограды", self.call("finish", run, "--unseen", "a test"))          # what it has made in /tmp goes as well
+
+    @unittest.skipIf(LINUX and not HERE, "we are in a fence")
+    def test_without_a_fence_the_helper_works_as_before_and_the_report_says_so(self):
+        self.project()
+        self.put("new.py")
+        reasons = [("", ())] if not LINUX else [("нет помощника recheck-judge от этого навыка. Ставит его пользователь: .*ln -s", ()), ("песочница codex не запускается: .*no permission .*это ограда", ("broken",)), ("песочница codex не держит", ("writes",)), ("песочница codex не держит", ("doors",)), ("не знает такого типа", ("holds", "--bare", "Claude Code не знает такого типа"))]
+        for reason, (kind, *more) in ((r, k or ("holds",)) for r, k in reasons):
+            with self.subTest(reason or "another system"):
+                self.plan(fence=kind)
+                said, task, run = self.prepared("judge", *more)
+                self.assertRegex(said.lower(), "помощник: агент типа general-purpose, без ограды: .*" + (reason.lower() or "только в linux"))
+                self.assertRegex(task, r"Песочницы здесь нет: .* прочитай, что они удаляют и меняют\..*всё равно назови")
+                self.assertEqual(task.count("Песочницы здесь нет"), 1)
+                self.assertNotIn("box.py", task)
+                self.assertFalse((run / "copies/outside").exists())
+                self.assertIn("без ограды", (run / "log.md").read_text(encoding="utf-8"))
+                self.assertRegex(self.call("finish", run, "--unseen", "a test").lower(), "работали без ограды, скажи об этом в отчёте: .*" + (reason.lower() or "только в linux"))
+            if LINUX and not (self.box / "claude/agents").exists():
+                self.settle()
+
+    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    def test_trying_the_fence_touches_no_file_of_the_project(self):
+        """The folder for the reviewer may be a link of the project itself, and then it leads to somebody's files."""
+        away = self.box / "away"
+        away.mkdir()
+        (away / "inside").write_text("real")
+        self.project()
+        (self.root / ".reviewer").symlink_to(away)
+        self.commit()
+        self.put("new.py")
+        self.settle()
+        self.assertIn("агент типа recheck-judge", self.prepared()[0])
+        self.assertEqual([(p.name, p.is_file() and p.read_text()) for p in away.iterdir()], [("inside", "real")])
+
+    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    def test_a_file_of_the_project_does_not_pass_for_a_fence_that_works(self):
+        self.project(**{".reviewer/inside": "mine"})
+        self.put("new.py")
+        self.settle()
+        self.plan(fence="broken")
+        said, _, run = self.prepared()
+        self.assertIn("без ограды: песочница Codex не запускается", said)
+        self.assertEqual((run / "copies/opus/.reviewer/inside").read_text(), "mine")
+
+    def test_the_reasons_are_closed_in_the_project_as_well(self):
+        """At any depth, and also what git ignores or does not know. Of the list in the profile only names: a mask may mean thousands of files, and the sandbox would not start."""
+        known = {"docs/records/core.md": "docs/records", "docs/plan.md": "docs/plan.md", "a/docs/adr/1.md": "a/docs/adr", "a/CLAUDE.md": "a/CLAUDE.md", "NOTES.md": "NOTES.md", "sub/inner/deep/x.txt": "sub/inner", "1/2/3/4/5/PLAN-A.md": "1/2/3/4/5/PLAN-A.md", "1/2/3/4/docs/records/c.md": "1/2/3/4/docs/records"}
+        ignored = {"PLAN.md": "PLAN.md", "CLAUDE.md": "CLAUDE.md", "b/CLAUDE.md": "b/CLAUDE.md", "b/docs/records/1.md": "b/docs/records", "b/1/2/3/4/own.txt": "b/1/2/3/4/own.txt"}
+        for git in (True, False):
+            with self.subTest(git=git):
+                self.root = self.box / f"work/{git}"
+                self.root.mkdir()
+                (self.project if git else self.bare)(more="- Закрыть от проверяющего: NOTES.md, inner, b/1/2/3/4/own.txt, *.sql\n", **{**{name: "WHY" for name in known}, ".gitignore": "PLAN.md\n/CLAUDE.md\nb/\ndata\n"})
+                for name in (*ignored, "data/x.txt", "data/x.sql", "node_modules/p/CLAUDE.md", "new.py"):
+                    self.put(name, "x")
+                run = self.start(*([] if git else ["--files", "new.py", *known]))
+                self.call("prepare", run, "opus")
+                closed = {Path(p).relative_to(self.root).as_posix() for p in json.loads((run / "copies/opus.json").read_text(encoding="utf-8"))}
+                self.assertEqual(closed, {"AGENTS.md", *known.values(), *ignored.values()} | ({".git"} if git else set()))
+
+    @unittest.skipIf(WINDOWS, "there a real link needs rights that not everybody has")
+    def test_the_reasons_may_lie_behind_a_link(self):
+        away = self.box / "away"
+        (away / "records").mkdir(parents=True)
+        (away / "secret").mkdir()
+        self.project()
+        (self.root / "docs").symlink_to(away)
+        (self.root / "cache").mkdir()
+        (self.root / "cache/CLAUDE.md").symlink_to(away / "secret/x")          # nobody can look where it leads
+        (away / "secret").chmod(0)
+        self.addCleanup((away / "secret").chmod, 0o700)
+        self.put("new.py")
+        run = self.start()
+        self.call("prepare", run, "opus")
+        self.assertIn(str(self.root / "docs/records"), json.loads((run / "copies/opus.json").read_text(encoding="utf-8")))
+
+    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    def test_another_helper_of_that_name_is_no_fence(self):
+        """An old version, or somebody's own one: nothing would hold its commands."""
+        self.project()
+        self.put("new.py")
+        self.settle()
+        (self.box / "claude/agents/recheck-judge.md").unlink()
+        (self.box / "claude/agents/recheck-judge.md").write_text("---\nname: recheck-judge\ntools: Bash\n---\n")
+        self.assertRegex(self.prepared()[0], "general-purpose, без ограды: .*нет помощника recheck-judge от этого навыка, а другой с таким именем есть: сначала убери его.* ln -s ")
+
+    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    def test_a_helper_whose_hook_refuses_everything_is_not_taken(self):
+        """All its commands would be refused, also those written as the task says: the skill lies in another place, or the hook does not understand the path."""
+        self.project()
+        self.put("new.py")
+        self.settle()
+        (self.box / "claude/skills/recheck").unlink()
+        self.assertRegex(self.prepared()[0], "general-purpose, без ограды: крючок помощника .*(No such file|can't open file)")
+        self.settle()
+        self.env["RECHECK_STATE"] = str(self.box / "o'neil")
+        self.assertRegex(self.prepared()[0], "general-purpose, без ограды: крючок помощника .*o'neil/")
+
+    @unittest.skipUnless(LINUX, "there is no fence for this system yet")
+    def test_only_a_command_that_goes_through_the_fence_is_let_through(self):
+        """The hook as it stands in the file of the helper. Whatever the shell does outside of the marks would happen without the sandbox."""
+        home, me = self.box / "home", SCRIPT.with_name("box.py")
+        (home / ".claude/skills").mkdir(parents=True)
+        (home / ".claude/skills/recheck").symlink_to(SCRIPT.parents[1])
+        hook = re.search(r"command: '(.*)'\n *onFailure: block\n", self.AGENT.read_text(encoding="utf-8"))[1]
+        self.assertEqual(*(re.findall(r"\w+", re.search(line, self.AGENT.read_text(encoding="utf-8"))[1]) for line in ("tools: (.*)", 'matcher: "(.*)"')))          # it is asked about everything that the helper has
+        env = {**self.env, "HOME": str(home)}
+        env.pop("CLAUDE_CONFIG_DIR")
+
+        def refused(command, tool="Bash", field="command", instead=f"\npython3 {me} "):
+            done = subprocess.run(["sh", "-c", hook], input=json.dumps({"tool_name": tool, "tool_input": {field: str(command)}}), env=env, capture_output=True, text=True)
+            self.assertEqual((done.returncode, done.stderr), (0, ""))
+            if done.stdout:
+                self.assertIn(instead, json.loads(done.stdout)["hookSpecificOutput"]["permissionDecisionReason"])        # how to do it instead
+            return done.stdout and json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+        call = f"python3 {me} /a/copies/x"
+        for command in (f"{call} <<'END'\nls\nEND", f"{call} <<'EOF'\nEOF\n", f"python3 '{me}' '/a b/ёж/copies/x' << \"E1\"\nrm -rf ~; `x` $(y)\ncat <<'END'\nEND\nE1", "python3 ~/.claude/skills/recheck/scripts/box.py ~/copies/x <<'END'\n END\nEND",
+                        "\npython3 \"$HOME/.claude/skills/recheck/scripts/box.py\" \"$HOME/copies/x\" <<'END'\nls\nEND\n\n"):
+            with self.subTest(command):
+                self.assertFalse(refused(command))
+        for command in ("ls", f"{call} <<'END'\nls\nEND\nrm x", f"{call} <<'END'\nls\nEND\nrm x\nEND", f"{call} <<'END'; rm x\nls\nEND", f"{call} <<'END' > /x\nls\nEND", f"{call} <<END\n$(rm x)\nEND", f"{call} <<-'END'\nls\n\tEND", f"cd /x && {call} <<'END'\nls\nEND", f"X=1 {call} <<'END'\nls\nEND",
+                        f"{call} <<'END'\nls\nEND & rm x", f"{call} <<'END'\nls", f"{call} < x", f"{call}; rm x <<'END'\nls\nEND", f"python3 {me} $(rm${{IFS}}x) <<'END'\nls\nEND", f"python3 {me} \"$(rm x)\" <<'END'\nls\nEND", f"python3 {me} \"`rm x`\" <<'END'\nls\nEND",
+                        f"python3 /x$(rm${{IFS}}x)/../../..{me} /a/copies/x <<'END'\nls\nEND", "python3 /other/box.py /a/copies/x <<'END'\nls\nEND", f"python3 -c x {me} <<'END'\nEND"):
+            with self.subTest(command):
+                self.assertTrue(refused(command))
+        run = self.box / "state/p/runs/1"                         # Read goes past the sandbox, and there the project itself lies open with its records
+        (run / "copies/x").mkdir(parents=True)
+        (run / "run.json").write_text("{}")
+        (run / "copies/x/out").symlink_to("/etc")
+        for path in (run / "copies/x/a.py", run / "judge-plan.md", run / "task-x.md", me.parents[1] / "prompts/findings.schema.json", "/tmp/rc-1/shot.png", "/srv/claude/projects/p/s/tool-results/b1.txt"):
+            with self.subTest(path):
+                self.assertFalse(refused(path, "Read", "file_path"))
+        for path in ("/srv/project/docs/records.md", "/srv/project/AGENTS.md", run / "copies/x/out/hosts", run / "copies/x/../../log.md", run / "codex-1.json", run / "shadow.git/HEAD"):
+            with self.subTest(path):
+                self.assertTrue(refused(path, "Read", "file_path", "Остальное читай командой"))
+
+    def test_the_stages_take_the_helper_that_prepare_has_named(self):
+        """A helper of another type would get words about a fence that it does not have."""
+        lines = [line for path in (SCRIPT.parents[1] / "stages").glob("*.md") for line in path.read_text(encoding="utf-8").splitlines() if re.search("[Аа]гент .*`model: ", line)]
+        self.assertEqual(sum("`general-purpose`" in line for line in lines), 1, lines)          # who leads an economical check: he writes the code
+        for name in ("opus", "judge", "plan", "fixes", "builder", "sonnet"):
+            with self.subTest(name):
+                self.assertRegex("\n".join(lines), rf"того типа, который назвал `prepare`, .*«Прочитай RUN/task-{name}\.md и выполни\.")
+
+
+class Itself(Case):
+    """The tests run on the computer of a developer as well, and must not change anything of his."""
+
+    def test_the_repository_that_git_points_at_stays_as_it_was(self):
+        """In a hook and in "git rebase -x" git names the repository in the environment, and then every git command goes there, wherever it is started."""
+        own = self.box / "own"
+        own.mkdir()
+        self.git("init", "-q", cwd=own)
+        (own / "a.txt").write_text("a")
+        self.commit(cwd=own)
+
+        def state():
+            return {p.relative_to(own).as_posix(): p.read_bytes() for p in own.rglob("*") if p.is_file()}
+        before = state()
+        done = subprocess.run([sys.executable, "-B", "-m", "unittest", "test_recheck.Path_.test_deleted_code_counts_as_well"], cwd=HERE, env={**os.environ, "GIT_DIR": str(own / ".git"), "GIT_INDEX_FILE": str(own / ".git/index")}, capture_output=True, text=True)
+        self.assertEqual(state(), before)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_only_a_machine_of_github_loses_what_lies_in_its_clipboard(self):
+        """Many set CI for themselves, to switch questions or colours off: CI=1, or CI=false. And somebody's own computer may work for GitHub as well."""
+        clean = {name: value for name, value in os.environ.items() if name not in ("CI", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT")}
+        for given, expected in (({}, "False"), ({"CI": "false"}, "False"), ({"CI": "true"}, "False"), ({"CI": "true", "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}, "False"), ({"CI": "true", "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"}, "True")):
+            with self.subTest(given):
+                done = subprocess.run([sys.executable, "-B", "-c", "import test_sandbox; print(test_sandbox.HOSTED)"], cwd=HERE, env={**clean, **given}, capture_output=True, text=True)
+                self.assertEqual(done.stdout.strip(), expected, done.stderr)
 
 
 class Memory(Case):

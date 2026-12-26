@@ -63,7 +63,7 @@
 **Критичный проект, цикл, первый круг:** одновременно с Codex смотрит свежий Opus.
 
 1. `recheck prepare RUN opus`, как только Codex запущен.
-2. Агент `general-purpose`, `model: opus`, `effort: high`. Задание целиком: «Прочитай RUN/task-opus.md и выполни. Работай только в папке КОПИЯ. Ответ верни полями из <навык>/prompts/findings.schema.json». Больше ничего не добавляй.
+2. Агент того типа, который назвал `prepare`, `model: opus`, `effort: high`. Задание целиком: «Прочитай RUN/task-opus.md и выполни. Работай только в папке КОПИЯ. Ответ верни полями из <навык>/prompts/findings.schema.json». Больше ничего не добавляй.
 3. `recheck reviewed RUN opus --findings ЧИСЛО`.
 
 ## 6. Codex недоступен

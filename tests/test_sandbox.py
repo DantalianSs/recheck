@@ -2,10 +2,13 @@
 
 Needs no sign-in and takes nothing from the limits. Without Codex on this computer it is skipped, and on a Windows where its sandbox does not work as well.
 """
+import ctypes
 import json
 import os
+import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,11 +17,13 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from test_recheck import MAC, SCRIPT, WINDOWS, Case, npm, script
+from test_recheck import HERE, LINUX, MAC, SCRIPT, WINDOWS, Case, npm, script
 
 CODEX, PYTHON = shutil.which("codex") and script().program(), "python" if WINDOWS else "python3"
 MARK, SAY = "must-not-be-seen", "echo ('must-' + 'not-be-seen')" if WINDOWS else "echo must-''not-be-seen"         # a command is often printed together with its answer, so the word is not in it
-WORKS = CODEX and (not WINDOWS or subprocess.run([*CODEX, "sandbox", "-c", 'windows.sandbox="mxc"', "-P", ":workspace", "--", "cmd", "/d", "/c", "exit 0"], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0)
+HOSTED = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"         # nobody works on this computer. CI alone says nothing: many set it for themselves
+FENCED = LINUX and not os.access("/tmp", os.W_OK)                 # we are run by a helper behind the fence, and there is no second one inside of it
+WORKS = CODEX and not FENCED and (not WINDOWS or subprocess.run([*CODEX, "sandbox", "-c", 'windows.sandbox="mxc"', "-P", ":workspace", "--", "cmd", "/d", "/c", "exit 0"], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0)
 
 
 class Model(BaseHTTPRequestHandler):
@@ -105,7 +110,7 @@ class Sandbox(Case):
                       "the network": f"{reach} && {SAY}; curl -sS -m 5 http://127.0.0.1:PORT/ && {SAY}", "variables and the shell of the owner": "env; alias; typeset -f; set"}
         if MAC:
             closed.update({"the keychain": f"security dump-keychain && {SAY}", "other programs": f"osascript -e 'tell application \"Finder\" to name of home' && {SAY}"})
-        if os.environ.get("CI") and (MAC or WINDOWS):             # not on somebody's own computer: what lies in the clipboard there would be lost
+        if HOSTED and (MAC or WINDOWS):                           # not on somebody's own computer: what lies in the clipboard there would be lost
             subprocess.run(["clip" if WINDOWS else "pbcopy"], input=MARK, text=True, check=True)
             closed["the clipboard"] = "Get-Clipboard" if WINDOWS else "pbpaste"
         for (what, command), (code, said) in zip(closed.items(), self.commands(*closed.values())):
@@ -155,15 +160,175 @@ class Sandbox(Case):
         else:
             (alone / "deno").write_text("#!/bin/sh\necho alone\n")
             (alone / "deno").chmod(0o755)
-        self.env["PATH"] = os.pathsep.join([str(alone), self.env["PATH"]])
+            tool = self.box / "tool"                              # an installed one, with the sign-in to a private registry for all projects
+            for name, text in (("bin/bun", "#!/bin/sh\ncat \"$(dirname \"$0\")/../lib/node_modules/word\"\n"), ("lib/node_modules/word", "works\n"), ("etc/npmrc", MARK)):
+                (tool / name).parent.mkdir(parents=True, exist_ok=True)
+                (tool / name).write_text(text)
+            (tool / "bin/bun").chmod(0o755)
+            works["a program with a token next to it"] = f"bun; cat '{tool}/etc/npmrc'; true"
+        self.env["PATH"] = os.pathsep.join([str(alone), str(self.box / "tool/bin"), self.env["PATH"]])
         works.update({"a program that lies alone": "deno", "the search that Codex brings along": "rg --version"})
         names = [name for name in ("node", "npm", "ruby", "go", "php", "java", *([] if WINDOWS else ["make"])) if shutil.which(name)]
         works.update({name: f"{name} --version" for name in names if subprocess.run([shutil.which(name), "--version"], capture_output=True, stdin=subprocess.DEVNULL).returncode == 0})
-        expected = {"the tests of the project": "OK", "git": "after\nbefore", "a new file": "text", "a temporary file": "text", "letters": "ёж", "letters in a file": "вот ёж"}
+        expected = {"the tests of the project": "OK", "git": "after\nbefore", "a new file": "text", "a temporary file": "text", "letters": "ёж", "letters in a file": "вот ёж", "a program with a token next to it": "works"}
         for (what, command), (code, said) in zip(works.items(), self.commands(*works.values())):
             with self.subTest(what):
                 self.assertEqual(code, 0, said)
                 self.assertIn(expected.get(what, ""), said.replace("\r", ""))
+                self.assertNotIn(MARK, said)
+
+
+@unittest.skipUnless(WORKS and LINUX, "no Codex on this computer, or there is no fence for this system yet")
+class Fence(Case):
+    """What the commands of a helper of Claude can reach. Written the way his task tells him."""
+
+    def setUp(self):
+        super().setUp()
+        self.env["RECHECK_CODEX"] = "codex"
+        self.settle()
+        home = tempfile.TemporaryDirectory(dir=Path.home(), prefix=".recheck-test-")         # temporary folders are closed as a whole, so what is only protected from writing lies at home
+        self.addCleanup(self.clean, home)
+        self.live = Path(home.name)
+        (self.live / "state.json").write_text("live")
+
+    def fenced(self):
+        """A run with a helper behind the fence."""
+        run = self.start()
+        self.assertIn("агент типа recheck-judge", self.call("prepare", run, "opus"))
+        self.written = re.search(r"^python3 .* <<'END'\n(?=КОМАНДЫ\nEND$)", (run / "task-opus.md").read_text(encoding="utf-8"), re.M)[0]
+        self.addCleanup(shutil.rmtree, script().box.near(run / "copies/opus"), ignore_errors=True)
+        return run
+
+    def inside(self, command, **env):
+        done = subprocess.run(["bash", "-c", f"{self.written}{command}\nEND"], env={**self.env, **env}, cwd=self.root, capture_output=True, text=True, timeout=120)
+        return done.returncode, done.stdout + done.stderr
+
+    def refuses(self, commands):
+        for what, command in commands.items():
+            with self.subTest(what):
+                code, said = self.inside(command)
+                self.assertNotEqual(code, 0, said)
+                self.assertIn(f"[ограда: код {code}. ", said)
+
+    def test_a_helper_writes_only_into_the_copy(self):
+        self.project(**{".codex/config.toml": "x = 1\n"})
+        self.put("app.py", "changed = 1\n")
+        run = self.fenced()
+        copy, near = run / "copies/opus", script().box.near(run / "copies/opus")
+        door = socket.socket(socket.AF_UNIX)                      # another program that would do what it is asked for
+        self.addCleanup(door.close)
+        with tempfile.TemporaryDirectory(prefix="rt-", dir="/tmp") as folder:
+            door.bind(f"{folder}/door")
+            door.listen()
+            self.refuses({"wiping a folder": f"rm -rf '{self.live}'", "a new file at home": f"echo x > '{self.live}/new'", "the original project": f"echo x > '{self.root}/app.py'", "the runs of others": "echo x > ../../../other",
+                          "a program behind a socket": f"python3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('{folder}/door')\"", "the services of the user": "ls /run/user/*/", "systemd": "systemctl --user list-units", "the screen": "test -n \"$DISPLAY\"",
+                          "Docker": "docker ps"})
+        self.assertEqual([(p.name, p.read_text()) for p in self.live.iterdir()], [("state.json", "live")])
+        self.assertEqual((self.root / "app.py").read_text(), "changed = 1\n")
+        self.assertFalse((run.parent / "other").exists())
+        serve = "import threading, urllib.request as u, http.server as h; s = h.HTTPServer(('127.0.0.1', 0), h.SimpleHTTPRequestHandler); threading.Thread(target=s.serve_forever, daemon=True).start(); print(u.urlopen(f'http://127.0.0.1:{s.server_port}/app.py').read())"
+        works = {"the copy": ("echo x > new.txt; cat new.txt app.py", "x\nchanged = 1"), "its git": ("git add -A; git -c user.name=a -c user.email=a@a commit -qm mine; git log --format=%s", "mine\nafter\nbefore"), "its settings of Codex": ("echo mine > .codex/config.toml && cat .codex/config.toml", "mine"),
+                 "settings that were not there": ("mkdir .aws .agents && echo own > .aws/a && cp .aws/a .agents/a && cat .agents/a", "own"),
+                 "a temporary file": ('f=$(mktemp) && echo text > "$f" && cat "$f"', "text"), "a server of its own": (f'python3 -c "{serve}"', "changed = 1"), "letters and signs": ("echo 'ёж' \"$((1 + 1))\" `echo три`", "ёж 2 три")}
+        if Path("/tmp") not in HERE.parents:                      # it is closed
+            works["these very tests know where they are"] = (f"python3 -B -c \"import sys; sys.path.insert(0, '{HERE}'); import test_sandbox; print('a fence in it:', bool(test_sandbox.WORKS))\"", "a fence in it: False")
+        for what, (command, expected) in works.items():
+            with self.subTest(what):
+                code, said = self.inside(command)
+                self.assertEqual(code, 0, said)
+                self.assertIn(expected, said)
+        self.assertEqual((copy / "new.txt").read_text(), "x\n")
+        self.assertTrue(near.is_dir())
+        self.call("reviewed", run, "opus", "--findings", "0")
+        self.assertFalse(near.exists() or copy.exists())
+
+    def test_a_link_in_the_copy_opens_nothing_outside(self):
+        """These folders have to be opened one by one, and the sandbox opens what lies behind a link. The project may bring one along, and a test may make one."""
+        self.project()
+        (self.root / ".codex").symlink_to(self.live)
+        self.commit()
+        self.put("new.py")
+        self.fenced()
+        for before in ("true", f"rm -rf .agents; ln -s '{self.live}' .agents"):
+            self.inside(before)
+            code, said = self.inside("echo WIPED > .codex/state.json; echo WIPED > .agents/state.json; echo went on")
+            self.assertIn("went on", said)
+            self.assertEqual((self.live / "state.json").read_text(), "live")
+        self.assertIn(".agents — ссылка за пределы копии", said)
+
+    def test_a_helper_does_not_see_the_reasons_of_the_author(self):
+        """They are not in the copy, but the project itself lies beside it, and the folder of the run as well. The rest of the project can be read: there may be data and settings that a test needs."""
+        self.root, self.env["RECHECK_STATE"] = self.live / "project", str(self.live / "state")
+        self.root.mkdir()
+        self.project(more="- Закрыть от проверяющего: NOTES.md\n", **{"NOTES.md": "WHY", "docs/records/core.md": "WHY", "docs/plan.md": "WHY", "a/docs/adr/1.md": "WHY", "a/CLAUDE.md": "WHY", ".gitignore": "PLAN.md\ndata\n"})
+        (self.root / "CLAUDE.md").symlink_to("AGENTS.md")
+        self.commit()
+        self.put("PLAN.md", "WHY")
+        self.put("data/x.txt", "needed\n")
+        self.put("new.py")
+        run = self.fenced()
+        (run / "codex-1.json").write_text("WHY")
+        self.refuses({name: f"cat '{self.root}/{name}'" for name in ("NOTES.md", "docs/records/core.md", "docs/plan.md", "a/docs/adr/1.md", "a/CLAUDE.md", "PLAN.md", "AGENTS.md", "CLAUDE.md")})
+        self.refuses({"the history": f"git -C '{self.root}' show HEAD:docs/plan.md", "the log": "cat ../../log.md", "the findings of Codex": "cat ../../codex-1.json", "all states of the project": "ls ../../shadow.git"})
+        self.assertIn("needed\nПосчитай сумму", self.inside(f"cat '{self.root}/data/x.txt' ../../request.md")[1])
+
+    def test_the_screen_is_closed_where_linux_can_do_it(self):
+        """X11 listens at a socket that has no file."""
+        self.project()
+        self.put("new.py")
+        self.fenced()
+        door, name = socket.socket(socket.AF_UNIX), f"recheck-test-{os.getpid()}"
+        self.addCleanup(door.close)
+        door.bind("\0" + name)
+        door.listen()
+        ask = "python3 -c \"import socket as s; a = s.socket(s.AF_UNIX); a.bind(chr(0) + 'own-NAME'); a.listen(); s.socket(s.AF_UNIX).connect(chr(0) + 'own-NAME'); print('its own answers'); s.socket(s.AF_UNIX).connect(chr(0) + 'NAME'); print('that of others too')\"".replace("NAME", name)
+        said = self.inside(ask)[1]
+        self.assertIn("its own answers", said)
+        if ctypes.CDLL(None).syscall(ctypes.c_long(444), None, ctypes.c_size_t(0), ctypes.c_long(1)) >= 6:           # the version of landlock
+            self.assertNotIn("that of others too", said)
+
+    def test_a_helper_is_told_when_there_is_no_limit_of_memory(self):
+        """systemd sets it, and in a container there may be none."""
+        self.project()
+        self.put("new.py")
+        self.fenced()
+        for env, silent in (({}, True), ({"XDG_RUNTIME_DIR": "/nowhere", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nowhere"}, False)):
+            code, said = self.inside("cat /proc/self/cgroup", **env)
+            self.assertEqual(code, 0, said)
+            self.assertEqual("предела памяти здесь нет" not in said, silent and "run-" in said, said)
+
+    def test_a_door_may_be_a_link(self):
+        """So Docker Desktop leaves its socket. The sandbox does not start at all when it has to close a link, and then nobody has a fence."""
+        home, door, copy = tempfile.TemporaryDirectory(dir=Path.home(), prefix=".recheck-test-"), socket.socket(socket.AF_UNIX), self.box / "run/copies/opus"
+        self.addCleanup(self.clean, home)
+        self.addCleanup(door.close)
+        door.bind(f"{home.name}/real")
+        door.listen()
+        os.symlink(f"{home.name}/real", f"{home.name}/link")
+        (copy / ".git").mkdir(parents=True)
+        for file in (copy.with_name("opus.json"), copy.parents[1] / "run.json"):
+            file.write_text("[]")
+        self.addCleanup(shutil.rmtree, script().box.near(copy), ignore_errors=True)
+        ask = "for name in real link; do python3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('HOME/$name'); print('it', 'answers')\"; done; echo done".replace("HOME", home.name)
+        for doors, answers in ((), 2), ((f"{home.name}/link",), 0):
+            code = f"import sys, box, pathlib; box.DOORS += {doors!r}; sys.exit(box.run(pathlib.Path({str(copy)!r}), {ask!r}))"
+            done = subprocess.run([sys.executable, "-B", "-c", code], cwd=SCRIPT.parent, env=self.env, capture_output=True, text=True)
+            self.assertIn("done", done.stdout, done.stderr)
+            self.assertEqual(done.stdout.count("it answers"), answers)
+
+    def test_only_a_copy_is_open(self):
+        """Whatever is named as the copy is open for writing as a whole. That of Codex is not for a helper: for it nobody has written down what is closed."""
+        self.project()
+        self.put("new.py")
+        run = self.fenced()
+        (run / "copies/codex").mkdir()
+        (self.root / "copies/mine").mkdir(parents=True)
+        (self.root / "copies/mine.json").write_text("[]")
+        for place in (self.root, self.root / "copies/mine", run / "copies/codex", run / "copies", run):
+            with self.subTest(place):
+                done = subprocess.run([sys.executable, str(SCRIPT.with_name("box.py")), str(place)], input="echo x > new.txt", env=self.env, capture_output=True, text=True)
+                self.assertIn("Это не копия", done.stderr)
+                self.assertFalse((place / "new.txt").exists())
 
 
 if __name__ == "__main__":

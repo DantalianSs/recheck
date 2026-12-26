@@ -25,6 +25,13 @@ if sys.argv[1] == "app-server":
     time.sleep(30)
 elif sys.argv[1:4] == ["sandbox", "-P", ":workspace"]:             # a new test runs in it for the first time
     sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:], cwd=sys.argv[sys.argv.index("-C") + 1]).returncode)
+elif sys.argv[4:6] == ["-P", "box"]:                                # the fence of the helpers: the script tries whether it holds
+    kind, script = plan.get("fence", "holds"), sys.argv[-1]
+    if kind != "writes":                                          # one that is no sandbox at all lets one of the two through
+        script = script.replace("echo out > ", "false ")
+    if kind != "doors":
+        script = script.replace("ls ", "false ")
+    sys.exit("no permission" if kind == "broken" else subprocess.run(["bash", "-c", script], cwd=sys.argv[sys.argv.index("-C") + 1]).returncode)
 elif sys.argv[1] == "sandbox":                                      # Windows looks through it before the code is shown
     file, place, said = Path(sys.argv[-1]), Path(sys.argv[sys.argv.index("-C") + 1]), plan.get("sandbox", "")
     if "git" in sys.argv:

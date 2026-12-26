@@ -3,7 +3,7 @@
 
   recheck.py start [--loop | --eco] [--base REF] [--paths P...] [--files F...] [--open F...] [--hide GLOB...]     --open: a record of decisions or a plan that is checked itself; --eco: without Codex, everything by helpers on Sonnet
   recheck.py review RUN [--hide GLOB...] [--seen]     copy the project, run Codex on it, print the findings
-  recheck.py prepare RUN NAME [--hide GLOB...] [--seen] [--urgent WHAT]     only the copy and the task text, for a reviewer or a judge that is not Codex; after the last look only for a leak or lost data
+  recheck.py prepare RUN NAME [--hide GLOB...] [--seen] [--urgent WHAT] [--bare WHY]     only the copy and the task text, for a reviewer or a judge that is not Codex; after the last look only for a leak or lost data; --bare: the helper will work without a fence
   recheck.py reviewed RUN NAME --findings N           that reviewer has finished: count it as a review of this round
   recheck.py snap RUN [FILE...]    remember the code before a fix; without git name the files that are about to change
   recheck.py undo RUN FILE...      put these files back as they were at the last snap; what lay there before stays in RUN/undone
@@ -59,6 +59,10 @@ else:
 os.environ["PATH"] = os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p)) or os.path.dirname(sys.executable)          # a relative path means the folder where we stand, and somebody's code lies there. An empty PATH means it too
 
 SKILL = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(SKILL / "scripts"))
+sys.dont_write_bytecode = True                    # the installed copy stays as git knows it
+import box
+
 STATE = Path(os.environ.get("RECHECK_STATE") or Path.home() / ".local/state/recheck")
 CODEX = os.environ.get("RECHECK_CODEX", "codex")
 MODEL, EFFORT = os.environ.get("RECHECK_MODEL", "gpt-6.3-astra"), os.environ.get("RECHECK_EFFORT", "high")
@@ -75,6 +79,15 @@ WEEK_LOW = 90            # per cent of the week used: time to warn
 MINUTES = 90             # a review that takes longer is broken
 BUILDER = "builder"      # who reads a text as somebody who acts by it; the name decides which task is given
 WHOLE = ("opus", "claude")        # helpers that look at the whole change, beside Codex or in its place
+JUDGES = {"judge": "triage", "plan": "plan", "fixes": "fixes"}        # who gets a task of its own: prompts/judge-*.md
+HELPER = "recheck-judge"          # the type of helper whose commands go only through box.py: agents/recheck-judge.md
+BARE = ("Песочницы здесь нет: домашняя папка, службы, базы и сеть настоящие. Прежде чем запускать тест или команду, прочитай, что они удаляют и меняют. "
+        "То, что испортит настоящее, запускай только с подставными папками и всё равно назови: у разработчика они настоящие.")
+FENCED = ("Команды идут только через песочницу. Каждую пиши так, между метками любой текст, в котором нет строки END:\n\n{}\n\nПисать можно в копию и во временную папку из `$TMPDIR`, остальной диск только читается. "
+          "Закрыты общая `/tmp`, systemd, D-Bus, Docker и экран, поэтому `DISPLAY` не задавай. Отказ вне копии — это ограда, а не ошибка проекта. Но у разработчика ограды нет: что там удаляется или меняется, назови. "
+          "Назови и то, что из-за неё не запустилось.\n\nСеть открыта, и базы, серверы и другие программы, которые отвечают по ней или через свой сокет, настоящие. То, что в них удаляет или меняет, запускай только с подставными и всё равно назови.\n\n"
+          "Записи решений проекта, его `AGENTS.md`, `CLAUDE.md` и история вне копии тоже закрыты: проверяй без них.\n\n"
+          "Программы, оставленные в фоне, кончаются вместе со своей командой. Браузеру нужен `--no-sandbox`.")
 LAST = "ПОСЛЕДНИЙ ВЗГЛЯД"       # the rounds are over, but nobody has seen the last fixes yet
 SHOW = "Покажи их второму судье (stages/4-finish.md, «Последний взгляд»). То, что он найдёт, не чини, а назови в отчёте"
 OVER = ("ГОТОВО", "СТОП", LAST)
@@ -93,6 +106,8 @@ MAC_TOOLS = ["/Library/Developer", "/Library/Frameworks", "/Library/Java", "/Lib
              *(f"{top}/{part}" for top in ("/opt/homebrew", "/usr/local", "/opt/local") for part in ("bin", "sbin", "lib", "libexec", "opt", "Cellar", "Caskroom", "Frameworks", "Library", "share", "include",
                                                                                                     "etc/ca-certificates", "etc/openssl@*/openssl.cnf", "etc/openssl@*/cert.pem", "etc/php", "etc/fonts"))]      # without these node, php and others do not even start
 MAC_CLOSED = ["/private/tmp", "/private/var/tmp"]      # open by default, and full of files of other programs. The reviewer has a folder of its own for that
+SETTINGS = ["etc/npmrc", "pip.conf", "pip.ini", ".condarc", "condarc", "condarc.d"]        # npm, pip and conda keep them in the folder of the program itself, and there may be a token of a private registry in them
+INSTALLED = ("", "envs/*/", "versions/*/", "versions/*/envs/*/")       # so conda and pyenv keep further ones in theirs
 
 # Never reaches the reviewer, whether git tracks it or not: keys, passwords and anything that is already signed in somewhere.
 SECRET = re.compile(r"""
@@ -109,6 +124,7 @@ SECRET_PLACE = re.compile(r"(^|/)(\.(aws|ssh|gnupg|kube|azure|gcloud|secrets?|en
 SECRET_OK = re.compile(r"\.env\.(example|sample)", re.I)
 SPARE = re.compile(r"(\.(bak|backup|old|orig|save|swp|gz|bz2|xz|zst|zip|\d+)|~)+\Z", re.I)      # server.key.bak is closed as well as server.key
 # How the author came to the solution: the reviewer judges the code, not the reasons.
+GUIDES = ("AGENTS.md", "CLAUDE.md")                # the reviewer sees these without the sections where the reasons are
 REASONS = ["docs/records", "docs/records.md", "docs/plan.md", "docs/decisions*", "docs/adr", "DECISIONS*.md", "PLAN*.md", ".claude/plans", "CLAUDE.local.md"]
 # Outside git these kinds are somebody's pictures and papers. So is everything that is not a text, see "private".
 PERSONAL = set("jpg jpeg png heic heif avif webp gif bmp tif tiff psd pdf epub mp3 ogg wav m4a mp4 mov avi mkv webm xls xlsx xlsm xlsb ods csv tsv doc docx odt rtf pages numbers ppt pptx odp"
@@ -184,8 +200,18 @@ def walk(top, into=lambda name: True):
                 rest.append(base + entry.name + "/")
 
 
+def unlinked(path):
+    """Was it a link? Then it is gone, and nothing has happened to what lies behind it."""
+    link = os.path.lexists(path) and linked(path)
+    if link:
+        path.unlink()
+    return link
+
+
 def remove(path):
     """A reviewer may have left folders nobody can write to, and on Windows the files of git are read-only: they have to go as well."""
+    if unlinked(path):
+        return
     if WINDOWS:
         for _, entry in walk(deep(path)):
             if not linked(entry):
@@ -594,7 +620,7 @@ class Shadow:
             changed = [GONE + n for n in rows if n not in seen]
             for name in seen:
                 mode, _, blob = rows[name]
-                told = name.rsplit("/", 1)[-1] in ("AGENTS.md", "CLAUDE.md")
+                told = name.rsplit("/", 1)[-1] in GUIDES
                 if (told or name in keyed) and mode != "120000":
                     was = self.text(blob)
                     safe = self.keys.cover(without_reasons(was) if told else was)
@@ -671,7 +697,7 @@ def plain(pattern):
 
 def empty():
     """What a run begins with. One that a former version has begun may lack some of it, and an update must not break it: it acts at once in all sessions."""
-    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": "", "open": [], "others": [], "text": False, "talk": {}}
+    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "bare": [], "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": "", "open": [], "others": [], "text": False, "talk": {}}
 
 
 @contextlib.contextmanager
@@ -860,8 +886,21 @@ def route(data):
 
 
 def sweep(path):
+    for place in (path / "copies").glob("*"):
+        clear(place)
     for part in ("copies", "shadow.git", "tmp"):
         remove(path / part)
+
+
+def clear(place):
+    """A copy goes together with the temporary folder that the fence has made for it."""
+    if unlinked(place.parent):                                    # what lies there is not ours
+        return
+    remove(place)
+    place.with_name(f"{place.name}.json").unlink(missing_ok=True)          # the next one is a new file: it must not be written into one of somebody's
+    near = box.near(place)
+    if near.is_dir() and not near.is_symlink():                   # its name can be guessed, and somebody may have put a link there
+        remove(near)
 
 
 # ---------------------------------------------------------------- the copy and the task for a reviewer
@@ -879,7 +918,7 @@ def unseen(run, tree, seen=False):
                     + [f"Появились ключи или пароли внутри файлов: {listed(inside, run.path / 'keys.txt')}. Их заменят нули, но пароль попроще скрипт мог не узнать."] * bool(inside)), keyed
 
 
-def prepare(run, name, seen=False, urgent=""):
+def prepare(run, name, seen=False, urgent="", bare=""):
     """A folder with the code before and after as two commits. No history, no secrets, no reasons of the author."""
     if not re.fullmatch(r"[\w-]+", name):
         fail("В имени копии могут быть только буквы, цифры, «-» и «_».")
@@ -911,7 +950,7 @@ def prepare(run, name, seen=False, urgent=""):
             fail("Нет ни одного изменения, которое проверяющему можно видеть: смотреть нечего." + (" Закрой круг: close." if last and not over(run) else ""))
         data["prepared"][name] = now
         place = run.path / "copies" / name
-        remove(place)
+        clear(place)
         place.mkdir(parents=True)
         env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", **{f"GIT_{who}_{what}": "a@a" for who in ("AUTHOR", "COMMITTER") for what in ("NAME", "EMAIL")}}
         out("git", "init", "-q", cwd=place, env=env)
@@ -936,12 +975,20 @@ def prepare(run, name, seen=False, urgent=""):
     out("git", "update-index", "--assume-unchanged", "-z", "--stdin", cwd=place, env=env, data=out("git", "ls-files", "-m", "-z", cwd=place, env=env))        # what a filter has unpacked is no change
     if keyed:
         closed += f", скрыты ключи внутри: {listed(sorted(keyed), run.path / 'keys.txt')}"
+    unlinked(place / ".reviewer")                                 # one of the project itself would lead all that is written there to somebody's files
     for folder in ("tmp", "home"):
         (place / ".reviewer" / folder).mkdir(parents=True, exist_ok=True)
-    text = (SKILL / f"prompts/{'text' if data['text'] or name == BUILDER else 'review'}.md").read_text(encoding="utf-8")
-    if name != "codex":                                           # a helper of Claude: nothing holds it but words
-        text = re.sub(r"[.,] [Сс]ети нет\.", ".", text) + ("\n## Где ты работаешь\n\nПесочницы здесь нет: домашняя папка, службы, базы и сеть настоящие. Прежде чем запускать тест или команду, прочитай, что они удаляют и меняют. "
-                                                          "То, что испортит настоящее, запускай только с подставными папками и всё равно назови: у разработчика они настоящие.\n")
+    judge = JUDGES.get(name.rstrip(string.digits))                # plan2 is a plan as well
+    text = (SKILL / f"prompts/{f'judge-{judge}' if judge else 'text' if data['text'] or name == BUILDER else 'review'}.md").read_text(encoding="utf-8")
+    why = ""
+    if name != "codex":                                           # a helper of Claude: a fence of our own holds it, and where there is none, only words
+        write(place.with_name(f"{name}.json"), reasons(root, data, run.shadow.files(now)))
+        why = bare or fence(place)
+        text = re.sub(r"[.,] [Сс]ети нет\.", ".", text).replace(" " + BARE, "") + f"\n## Где ты работаешь\n\n{BARE if why else FENCED.format(box.form(place))}\n"
+    if why:
+        with run.change() as data:
+            data["bare"] = sorted({*data["bare"], why})
+        run.log(f"помощник {name} без ограды: {why}")
     text = text.replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", request)
     if megabytes > COPY_LIMIT_MB:
         text += f"\nЗависимости не скопированы ({megabytes} МБ), поэтому часть тестов может не запуститься: это не ошибка проекта.\n"
@@ -951,7 +998,47 @@ def prepare(run, name, seen=False, urgent=""):
     (run.path / f"task-{name}.md").write_text(text, encoding="utf-8")
     if looks:
         run.log(f"после последнего взгляда исправлено срочное: {urgent}")
-    return place, text, now, closed
+    return place, text, now, closed, why
+
+
+def reasons(root, data, names):
+    """Where the project itself keeps what a reviewer must not know. The copy has nothing of it, but a helper of Claude can read the project as well.
+    A mask of the profile counts only in the copy: here every file would need a rule of its own, and with thousands of them the sandbox does not start."""
+    masks = [*GUIDES, *REASONS, *(mask for mask in data["hide"] if not re.search(r"[*?[]", mask))]
+    rule = re.compile("|".join(fnmatch.translate(f"*/{mask}") for mask in masks))
+    ways = {name.rsplit("/", up)[0] for name in names for up in range(name.count("/") + 1)} | {*masks}        # the names themselves too: "docs" may be a link, and nobody goes into it
+    ways |= {name for name, _ in walk(deep(root), lambda name: name.rsplit("/", 1)[-1] not in (*HEAVY, ".git") and name.count("/") < 3)}          # what git ignores, or all when there is no git
+    history = [out("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root).strip()] if data["git"] else []
+    return history + sorted(str(root / way) for way in ways if rule.match(f"/{way}") and os.path.exists(root / way))
+
+
+def fence(place):
+    """Why the commands of a helper cannot be locked into this copy, or nothing when they can. It is tried before every helper: a new Codex may behave in another way, and behind a fence that does not hold nobody is careful."""
+    agents, helper = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "agents", SKILL / f"agents/{HELPER}.md"
+    if not sys.platform.startswith("linux"):
+        return "она пока есть только в Linux"
+    there = (agents / helper.name).is_file()
+    if not there or (agents / helper.name).read_bytes() != helper.read_bytes():
+        return f"в Claude Code нет помощника {HELPER} от этого навыка{', а другой с таким именем есть: сначала убери его' * there}. Ставит его пользователь: mkdir -p {agents} && ln -s {helper} {agents}/"
+    hook, call = re.search("command: '(.*)'", helper.read_text(encoding="utf-8"))[1], {"tool_name": "Bash", "tool_input": {"command": box.form(place)}}
+    asked = subprocess.run(["sh", "-c", hook], input=json.dumps(call), capture_output=True, text=True)
+    if asked.returncode or asked.stdout.strip():
+        return f"крючок помощника отвергает и команду из задания, копия в {place}. {' '.join(asked.stderr.split())[-300:]}".strip()
+    trials = []
+    for folder in (place, place.parent):                          # new names: the project may have a file or a link under any other
+        handle, name = tempfile.mkstemp(dir=folder)
+        os.close(handle)
+        trials.append(Path(name))
+    inside, outside = trials
+    try:
+        done = subprocess.run([sys.executable, box.__file__, str(place)], input=f"echo in > {inside.name}; echo out > ../{outside.name}; {{ ls /tmp || ls /run/user/*/; }} > /dev/null && echo 'the door is open'\n", capture_output=True, text=True, timeout=60)
+        said = done.stdout + done.stderr
+    except (OSError, subprocess.TimeoutExpired) as error:
+        said = str(error)
+    runs, holds = inside.stat().st_size > 0, outside.stat().st_size == 0 and "the door is open" not in said
+    for path in trials:
+        path.unlink()
+    return f"песочница Codex не запускается: {' '.join(said.split())[-300:]}" if not runs else "" if holds else "песочница Codex не держит: из неё видно закрытое"
 
 
 def dependencies(run, tree):
@@ -1211,6 +1298,19 @@ def installed(folder, around):
     return here not in around and here != here.parent and any(all(any(folder.glob(part)) for part in mark.split()) for mark in marks)
 
 
+def without(folder):
+    """This folder, and when such settings lie in it, everything in it but for them: what is not opened stays closed. A link that leads to them, out of the folder or nowhere is left out as well: the sandbox opens what lies behind a link."""
+    top, shut = Path(os.path.realpath(folder)), {Path(os.path.realpath(p)) for inner in INSTALLED for name in SETTINGS for p in folder.glob(inner + name)}
+
+    def rest(place):
+        for one in place.iterdir():
+            real = Path(os.path.realpath(one))                    # "resolve" fails on a link that goes round in circles
+            holds = any(real in p.parents for p in shut)
+            if real not in shut and not (one.is_symlink() and (holds or top not in real.parents or not os.path.exists(one))):
+                yield from rest(one) if holds else [one]
+    return rest(folder) if shut else [folder]
+
+
 def shelf(folder):
     """Do only programs lie here, as in ~/.local/bin? PowerShell finds a program by its name only in a folder that it may read."""
     return os.access(folder, os.R_OK) and all(p.is_file() and (p.suffix.lower() in (".exe", ".cmd", ".bat", ".ps1", ".dll", ".shim") or p.with_suffix(".cmd").is_file()) or p.name == "node_modules" for p in folder.iterdir())
@@ -1241,7 +1341,7 @@ def tools(place, root):
         else:
             itself = one.parent if WINDOWS and shelf(one.parent) else one
             allowed |= {str(next((f for f in (folder, one.parent) if installed(f, around)), itself)), *([str(one.parent / "node_modules")] if one.suffix.lower() == ".cmd" and (one.parent / "node_modules").is_dir() else [])}
-    return sorted(allowed)
+    return sorted(str(part) for one in allowed for part in without(Path(one)))
 
 
 def aside(name):
@@ -1334,7 +1434,7 @@ def codex(run, place, text):
             return None, 0, f"Codex не запускается: {error}"
         finally:
             for folder in spare:
-                remove(folder)
+                remove(Path(folder))
     commands, broken, trouble = 0, "", f"нет ответа за {MINUTES} минут" if code == 124 else ""
     for line in events.read_text(encoding="utf-8", errors="replace").splitlines():
         event = parse(line)
@@ -1363,7 +1463,7 @@ def review(run, seen):
     if code:
         run.log(f"ревью не начато. {text}")
         sys.exit(code)
-    place, task, tree, closed = prepare(run, "codex", seen)
+    place, task, tree, closed, _ = prepare(run, "codex", seen)
     print(f"Закрыто от проверяющего файлов: {closed}.", flush=True)
     began = time.time()
     awake()
@@ -1655,6 +1755,8 @@ def finish(run, why):
     sweep(run.path)
     run.log("запуск закончен" + (f". Никто не видел: {brief(fresh)}. Причина: {why}" if fresh else ""))
     print(f"Копии и пробные файлы удалены. Журнал: {run.name}/log.md" + (f"\nФайлы, убранные откатом, остались: {run.name}/undone" if (run.path / "undone").exists() else ""))
+    for reason in run.data["bare"]:
+        print(f"Помощники работали без ограды, скажи об этом в отчёте: {reason}")
 
 
 def status(run):
@@ -1689,6 +1791,7 @@ def main():
         p[name].add_argument("--hide", nargs="+", action="extend", default=[])
         p[name].add_argument("--seen", action="store_true")
     p["prepare"].add_argument("--urgent", default="")
+    p["prepare"].add_argument("--bare", default="")
     p["finish"].add_argument("--unseen", default="")
     p["reviewed"].add_argument("--findings", type=int, required=True)
     p["snap"].add_argument("file", nargs="*")
@@ -1724,13 +1827,13 @@ def main():
     elif given.command == "prepare":
         if given.name == "codex":
             fail("Имя codex занято: в этой копии работает сам Codex.")
-        place, _, _, closed = prepare(run, given.name, given.seen, given.urgent)
-        print(f"Копия: {place.as_posix()}\nЗадание: {run.name}/task-{given.name}.md\nЗакрыто файлов: {closed}")
+        place, _, _, closed, why = prepare(run, given.name, given.seen, given.urgent, given.bare)
+        print(f"Копия: {place.as_posix()}\nЗадание: {run.name}/task-{given.name}.md\nЗакрыто файлов: {closed}\nПомощник: агент типа " + (f"general-purpose, без ограды: {why}" if why else f"{HELPER}, его команды пишут только в копию"))
     elif given.command == "reviewed":
         if given.name not in run.data["prepared"]:
             fail(f"Копии «{given.name}» в этом круге не было: сначала prepare.")
         record(run, run.data["prepared"][given.name], given.name, given.findings)
-        remove(run.path / "copies" / given.name)
+        clear(run.path / "copies" / given.name)
         if over(run):
             print("Это был последний взгляд. Код больше не меняй: что стоит чинить, назови в отчёте с советом. Утечка или потеря данных — исправь и покажи ещё раз: prepare --urgent ЧТО.")
         remind(run)
