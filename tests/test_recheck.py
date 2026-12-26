@@ -2377,6 +2377,13 @@ class Eco(Case):
         for part in ("Экономно", "stages/eco.md", "личный бот, один человек", "Худшее, что может случиться: пропадёт запись", (run / "request.md").read_text(encoding="utf-8").strip(), (run / "scenarios.md").read_text(encoding="utf-8").strip()):
             self.assertIn(part, said)
 
+    def test_the_helper_is_told_the_language_of_the_report(self):
+        """He writes it, and he does not see the conversation. Everybody else has the rule in SKILL.md."""
+        page = (SCRIPT.parents[1] / "stages/eco.md").read_text(encoding="utf-8")
+        self.assertRegex(page, r"«Ты ведёшь проверку\..*Язык отчёта: ЯЗЫК ПОЛЬЗОВАТЕЛЯ»\.\n")
+        self.assertRegex(page, r"(?m)^4\. Ответь отчётом .*на языке, который назван в задании")
+        self.assertIn("**С пользователем говори на его языке:**", (SCRIPT.parents[1] / "SKILL.md").read_text(encoding="utf-8"))
+
 
 class Limits(Case):
     def ready(self):

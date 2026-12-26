@@ -8,7 +8,7 @@ The code is checked by another model, Codex. It gets only the code and your requ
 
 A spec, a plan or an instruction for an agent is checked not by a reviewer but by a builder: a fresh Claude goes through the text as if it had to work from it tomorrow.
 
-> **The skill itself speaks Russian for now:** its instructions, messages and reports, and most of the files in `docs/`. It works on code in any language. An English version is planned.
+> **Write to it in your own language:** questions, progress and the report come in the language you write in. The skill's own instructions, the messages of its script and most of the files in `docs/` are still in Russian, an English version is planned. It works on code in any language.
 
 ## Why
 
@@ -24,12 +24,12 @@ In Claude Code, when the work is finished:
 |---|---|
 | `/recheck` | a review, the fixes, a look at the fixes, a report |
 | `/recheck loop` | the same in rounds, until there is nothing left to fix, three rounds at most |
-| `/recheck экономно` ("economically") | a cheap check on Sonnet alone, without Codex. Only for small changes without much risk |
+| `/recheck cheaply`, in Russian `/recheck экономно` | a cheap check on Sonnet alone, without Codex. Only for small changes without much risk |
 | `/recheck Check branch X. This is what I asked for: …` | when the task isn't in the current conversation |
 
 On the first run in a project the skill shows you the project's profile and waits for your answer. After that it works on its own. It asks only if a fix noticeably changes behaviour, data or access, and in a loop it collects such questions for the end. With a text, the result often depends on your answer, so it asks about such places right after the first reading, in one message.
 
-At the end you get a report. This one is shortened, from a small practice project, a reading tracker:
+At the end you get a report, in the language you write in. This one is shortened, from a small practice project, a reading tracker:
 
 > You can use `streak` and `mark yesterday`: the three mistakes that were found are fixed. The check took two rounds, both by Codex, and in the second it found nothing. All 7 scenarios and 5 tests pass. Nothing is committed.
 >
@@ -119,7 +119,7 @@ If an instruction for an agent or a spec changes together with the code, the cod
 
 ### The economy form
 
-`/recheck экономно` ("economically") is for people with a tight usage limit or no Codex. The current session only prepares the check and passes on the report. A fresh subagent on Sonnet does the rest: it calls in a second one like itself to look at the code, sorts out the findings, makes the fixes and shows them to a third.
+`/recheck cheaply` is for people with a tight usage limit or no Codex. The current session only prepares the check and passes on the report. A fresh subagent on Sonnet does the rest: it calls in a second one like itself to look at the code, sorts out the findings, makes the fixes and shows them to a third.
 
 It takes only what goes the short way: up to 100 lines of code, no money, data or access involved, the project isn't critical. In all other cases the script refuses, and Claude offers the normal check. The script recognizes risk only by words in the code like `password`, `token` and `amount`, so Claude checks for it too. This form also doesn't take changes where a spec or an instruction for an agent makes up a noticeable part. Claude never chooses it on its own.
 
@@ -151,7 +151,7 @@ You need the last line only if there is something more to hide. For a repository
 
 ## Installation
 
-You need Linux, macOS or Windows 11, git, Python 3.9 or newer, Claude Code, and the Codex CLI, signed in. Codex is optional for `/recheck экономно`, but the sandbox is part of Codex: without Codex, new tests and Claude's subagents run with no sandbox.
+You need Linux, macOS or Windows 11, git, Python 3.9 or newer, Claude Code, and the Codex CLI, signed in. Codex is optional for `/recheck cheaply`, but the sandbox is part of Codex: without Codex, new tests and Claude's subagents run with no sandbox.
 
 ### Linux and macOS
 
