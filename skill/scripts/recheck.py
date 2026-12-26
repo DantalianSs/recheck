@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Helper of the recheck skill: snapshots, the closed copy for the reviewer, the Codex run, limits, the decision of the loop.
 
-  recheck.py start [--loop] [--base REF] [--paths P...] [--files F...] [--open F...] [--hide GLOB...]     --open: a record of decisions or a plan that is checked itself
+  recheck.py start [--loop | --eco] [--base REF] [--paths P...] [--files F...] [--open F...] [--hide GLOB...]     --open: a record of decisions or a plan that is checked itself; --eco: without Codex, everything by helpers on Sonnet
   recheck.py review RUN [--hide GLOB...] [--seen]     copy the project, run Codex on it, print the findings
   recheck.py prepare RUN NAME [--hide GLOB...] [--seen] [--urgent WHAT]     only the copy and the task text, for a reviewer or a judge that is not Codex; after the last look only for a leak or lost data
   recheck.py reviewed RUN NAME --findings N           that reviewer has finished: count it as a review of this round
@@ -74,9 +74,11 @@ REJECT_ROUNDS = 3        # for how many rounds a dropped finding is remembered
 WEEK_LOW = 90            # per cent of the week used: time to warn
 MINUTES = 90             # a review that takes longer is broken
 BUILDER = "builder"      # who reads a text as somebody who acts by it; the name decides which task is given
+WHOLE = ("opus", "claude")        # helpers that look at the whole change, beside Codex or in its place
 LAST = "ПОСЛЕДНИЙ ВЗГЛЯД"       # the rounds are over, but nobody has seen the last fixes yet
 SHOW = "Покажи их второму судье (stages/4-finish.md, «Последний взгляд»). То, что он найдёт, не чини, а назови в отчёте"
 OVER = ("ГОТОВО", "СТОП", LAST)
+FORMS = {"loop": "Цикл", "eco": "Экономно", "once": "Один раз"}
 COMPACTED = b'"subtype":"compact_boundary"'       # the mark that Claude Code leaves in the file of a conversation
 COPY_LIMIT_MB = 2000     # more dependencies than this are not copied
 BIG = 1_000_000          # bytes: a file outside git that is larger is a dump, not code
@@ -782,7 +784,7 @@ def start(given):
     path.mkdir(mode=0o700, parents=True)
     (path / "tmp").mkdir()
     hide = [p for p in map(plain, [*about(known, "Закрыть от проверяющего").split(","), *given.hide]) if p]
-    write(path / "run.json", {**empty(), "root": str(root), "mode": "loop" if given.loop else "once", "critical": critical, "where": where, "hide": hide,
+    write(path / "run.json", {**empty(), "root": str(root), "mode": "loop" if given.loop else "eco" if given.eco else "once", "critical": critical, "where": where, "hide": hide,
                               "git": bool(top), "scope": ["."] if top else [":(literal)" + n for n in files], "paths": paths, "open": opened, "talk": talk()[1]})
     run = Run(path)
     run.shadow.create()
@@ -815,10 +817,13 @@ def start(given):
     delicate = sorted({" ".join(m[0].lower().split()) for m in DELICATE.finditer(text)})
     size, prose = run.shadow.lines(before, now, both=True), all(TEXTS.search(n) for n in changed)
     reasons = ["критичный проект"] * critical + [f"больше {SMALL} строк"] * (size > SMALL) + ["задето: " + ", ".join(delicate[:6])] * bool(delicate)
+    if given.eco and (reasons or prose):
+        remove(path)
+        fail(f"Экономная проверка здесь не подходит: {'в изменении только документы, их и так читает свежий Claude без Codex' if prose else '; '.join(reasons)}. Файлы: {brief(changed)}. Есть среди них не из этой задачи — начни снова: --paths и перечисли свои. Нет — скажи это пользователю и предложи обычную: start")
     coded = run.data["coded"]
     with run.change() as data:
         data.update(before=before, first=now, snap=now, exact=run.shadow.exact(now), size=size, short=not reasons and not prose, text=prose, others=others, shown=now, keyed=keyed, coded=coded)
-    run.log(f"начало: {'цикл' if given.loop else 'один раз'}, {size} строк кода, файлов {len(changed)}, путь {route(run.data)}")
+    run.log(f"начало: {FORMS[run.data['mode']].lower()}, {size} строк кода, файлов {len(changed)}, путь {route(run.data)}")
 
     print(f"Запуск: {run.name}\nИзменение: {size} строк кода. Файлы: {brief(changed)}")
     print(f"Путь: {route(run.data)}" + f" ({'; '.join(reasons)})" * bool(reasons) + ". В изменении только документы, прочитай ещё stages/text.md" * prose)
@@ -1349,6 +1354,8 @@ def codex(run, place, text):
 
 def review(run, seen):
     still_open(run)
+    if run.data["mode"] == "eco":
+        fail("Форма экономная, Codex не участвует: смотрит свежий Sonnet, prepare RUN sonnet (stages/eco.md).")
     if run.data["text"] and (run.data["mode"] != "loop" or run.round > 1):
         fail(f"Это текст, его читает строитель: prepare RUN {BUILDER} (stages/text.md). Codex смотрит тексты один раз, в первом круге цикла.")
     text, code = explain(limits())
@@ -1385,18 +1392,22 @@ def still_open(run):
 
 
 def counted(run):
-    """The looks of this round that count, a builder reads only the text, and whether two are due at once."""
-    data = run.data
-    return [r for r in data["reviews"] if r["round"] == run.round and (data["text"] or r["by"] != BUILDER)], data["mode"] == "loop" and run.round == 1 and (data["critical"] or data["text"])
+    """The looks of this round that count, and whether two are due at once. A builder reads only the text. In the loop of a critical project a judge does not count either: he sees the reasons or the fixes."""
+    data, loop = run.data, run.data["mode"] == "loop"
+    counts = lambda who: data["text"] or (who in WHOLE or ", " in who if loop and data["critical"] else who != BUILDER)         # "MODEL, EFFORT" is Codex, whatever model is set now: no name of a helper has a comma
+    return [r for r in data["reviews"] if r["round"] == run.round and counts(r["by"])], loop and run.round == 1 and (data["critical"] or data["text"])
 
 
 def lacking(run):
     """Why this round cannot be closed yet. Nothing to say when it can."""
     mine, two = counted(run)
+    others = sorted({r["by"] for r in run.data["reviews"] if r["round"] == run.round} - {r["by"] for r in mine})
     if not mine:
-        return "В этом круге ещё не было ревью." + " Строитель читал только текст, код посмотреть тоже надо." * any(r["round"] == run.round for r in run.data["reviews"])
-    if two and all(r["by"].startswith(MODEL) for r in mine):
+        return "В этом круге ещё не было ревью." + f" Не в счёт: {', '.join(others)}. Строитель читает только текст, а судья — выводы или исправления." * bool(others)
+    if two and all(", " in r["by"] for r in mine):
         return f"{'Это текст: в первом круге кроме Codex его читает строитель' if run.data['text'] else 'Проект критичный: в первом круге кроме Codex смотрит и свежий Opus'}. Сначала prepare и reviewed."
+    if two and not run.data["text"] and len({r["by"] for r in mine}) < 2:          # of a text one reading is enough when Codex cannot look
+        return f"Проект критичный: в первом круге нужны два взгляда, а был один, {mine[0]['by']}. Сначала review, а если Codex недоступен, два отдельных Opus под именами {' и '.join(WHOLE)} (stages/1-review.md, раздел 6)."
     return ""
 
 
@@ -1405,7 +1416,7 @@ def stage(run):
     mine, two = counted(run)
     pages = ["4-finish"] if over(run) else ["4-finish"] * bool(run.data["rounds"]) + ["1-review"] if lacking(run) else ["1-review"] * (two and len(mine) == 1) + ["2-triage", "3-fix"]
     page = lambda name: f"{SKILL.as_posix()}/stages/{name}.md"
-    return " или ".join(map(page, pages)) + f", и ещё {page('text')}" * bool(run.data["text"])
+    return " или ".join(map(page, pages)) + f", и ещё {page('text')}" * bool(run.data["text"]) + f", и ещё {page('eco')}" * (run.data["mode"] == "eco")
 
 
 def talk():
@@ -1501,7 +1512,8 @@ def decide(data, fixed, passed, total, grown, seen=True, fresh=()):
     if loop:
         return "ЕЩЁ КРУГ", "исправления ещё никто не видел: " + (f"prepare RUN {BUILDER}" if data.get("text") else "review")
     if number == 1:
-        return "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ", "их ещё никто не видел. " + ("Путь короткий, смотрит Codex: review" if data["short"] else "Смотрит второй судья: prepare, потом reviewed")
+        return "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ", "их ещё никто не видел. " + ("Смотрит ещё один свежий Sonnet: prepare, потом reviewed" if data["mode"] == "eco" else
+                                                                       "Путь короткий, смотрит Codex: review" if data["short"] else "Смотрит второй судья: prepare, потом reviewed")
     return LAST, f"кругов больше нет, а последних исправлений ещё никто не видел. {SHOW}"
 
 
@@ -1647,9 +1659,10 @@ def finish(run, why):
 
 def status(run):
     data = run.data
-    print(f"{'Цикл' if data['mode'] == 'loop' else 'Один раз'}, путь {route(data)}{', проект критичный' if data['critical'] else ''}. Проект: {data['root']}")
+    print(f"{FORMS[data['mode']]}, путь {route(data)}{', проект критичный' if data['critical'] else ''}. Проект: {data['root']}")
     looks = sum(r["round"] == run.round for r in data["reviews"])
     print((f"Круги закончены: {data['rounds'][-1]['verdict']}. Взглядов после этого: {looks}." if over(run) else f"Открыт круг {run.round}, ревью в нём: {looks}.") + f" Что делать сейчас: {stage(run)}\n\n{(run.path / 'log.md').read_text(encoding='utf-8')}")
+    print(f"--- профиль проекта\n{profile(Path(data['root']), run.project)}\n")
     for name in ("request.md", "scenarios.md"):
         if (run.path / name).exists():
             print(f"--- {name}\n{(run.path / name).read_text(encoding='utf-8').strip()}\n")
@@ -1659,7 +1672,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
     p = commands.add_parser("start")
-    p.add_argument("--loop", action="store_true")
+    form = p.add_mutually_exclusive_group()
+    form.add_argument("--loop", action="store_true")
+    form.add_argument("--eco", action="store_true")
     p.add_argument("--base")
     p.add_argument("--paths", nargs="+", action="extend")
     p.add_argument("--files", nargs="+", action="extend")

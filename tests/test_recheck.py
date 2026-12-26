@@ -133,7 +133,7 @@ class Case(unittest.TestCase):
         self.git("commit", "-qm", "start")
 
     def call(self, *arguments, code=0, cwd=None):
-        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=60 if WINDOWS else 30)
+        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=180 if WINDOWS else 30)        # only against a command that hangs: a slow machine of GitHub needs more than a minute for a change of 500 files
         self.assertEqual(done.returncode, done.returncode if code is None else code, f"{arguments[0]}: {done.stdout}\n{done.stderr}")
         return done.stdout + done.stderr
 
@@ -2019,9 +2019,38 @@ class Rounds(Case):
         self.project(critical="да")
         self.put("new.py")
         run = self.start("--loop")
+        self.plan(commands=0)
+        self.call("review", run, code=3)                          # it has got its copy, but there was no review
+        for name in ("opus", "opus", "codex", "judge", "plan", "fixes", "claude"):          # the same one twice is still one, and a judge does not look at the whole change
+            if name != "codex":
+                self.call("prepare", run, name)
+            self.call("reviewed", run, name, "--findings", 0)
+            if name != "claude":
+                self.assertRegex(self.call("close", run, "--scenarios", "1/1", code=1), "нужны два взгляда.*opus.*claude")
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+
+    def test_a_judge_is_no_review_of_a_critical_loop(self):
+        """He sees the fixes or the reasons. In the first round and in the later ones the whole change is looked at by Codex or by the one in its place."""
+        self.project(critical="да")
+        self.put("new.py")
+        run = self.start("--loop")
+        self.env["RECHECK_MODEL"] = "gpt-5.4"                     # only for this command: a review stays a review whatever model is set later
+        self.call("review", run)
+        del self.env["RECHECK_MODEL"]
+        self.judged(run)
+        self.assertRegex(self.call("close", run, "--scenarios", "1/1", code=1), "кроме Codex смотрит и свежий Opus")
         self.call("prepare", run, "opus")
         self.call("reviewed", run, "opus", "--findings", 0)
+        self.fix(1)
+        self.assertIn("ЕЩЁ КРУГ", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total"))
+        self.judged(run)
+        self.assertRegex(self.call("close", run, "--scenarios", "1/1", code=1), "ещё не было ревью.*judge")
+        self.call("review", run)
         self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+
+    def judged(self, run):
+        self.call("prepare", run, "judge")
+        self.call("reviewed", run, "judge", "--findings", 0)
 
     def test_rules_of_the_decision(self):
         module = script()
@@ -2228,6 +2257,59 @@ class Path_(Case):
         self.start()
         self.assertIn("Изменение: 150 строк", self.said)
         self.assertIn("Путь: полный", self.said)
+
+
+class Eco(Case):
+    """Everything is done by helpers on Sonnet, so only a small change without risk goes this way."""
+    def test_only_a_small_change_without_risk_is_taken(self):
+        self.project()
+        for critical, name, text, why in (("нет", "a.py", "x = 1\n", ""), ("да", "a.py", "x = 1\n", "критичный проект"), ("нет", "a.py", "".join(f"v{i} = 1\n" for i in range(101)), "больше 100 строк"),
+                                          ("нет", "a.py", "os.remove(path)\n", "задето: os.remove"), ("нет", "notes.md", "rule\n", "только документы")):
+            with self.subTest(why=why):
+                self.put("AGENTS.md", PROFILE.format(critical=critical, more=""))
+                self.commit("--allow-empty")
+                self.put(name, text)
+                were = set(self.runs())
+                if why:
+                    self.assertRegex(self.call("start", "--eco", code=1), f"{why}.*{name}.*--paths")          # somebody else's edits beside ours look the same
+                    self.assertEqual(set(self.runs()), were)      # what is refused leaves nothing behind
+                    self.start()                                  # and the usual form takes it
+                else:
+                    self.start("--eco")
+                    self.assertIn("Путь: короткий", self.said)
+                (self.root / name).unlink()
+
+    def runs(self):
+        return self.box.glob("state/*/runs/*")
+
+    def test_codex_never_sees_it(self):
+        self.project()
+        self.put("app.py", "def total(a):\n    return sum(a) + 1\n")
+        run = self.start("--eco")
+        self.assertIn("Codex не участвует", self.call("review", run, code=1))
+        self.look(run)
+        self.put("app.py", "def total(a):\n    return sum(a) + 2\n")
+        said = self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total")
+        self.assertIn("ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ", said)
+        self.assertIn("Sonnet", said)
+        self.assertNotIn("Codex", said)
+        self.call("review", run, code=1)
+        self.look(run)
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+        self.call("finish", run)
+        self.assertEqual(list(self.fake.glob("seen-*")), [])
+
+    def look(self, run):
+        self.call("prepare", run, "sonnet")
+        self.call("reviewed", run, "sonnet", "--findings", 0)
+
+    def test_the_helper_learns_from_status_all_that_he_needs(self):
+        self.project()
+        self.put("new.py")
+        run = self.start("--eco")
+        said = self.call("status", run)
+        for part in ("Экономно", "stages/eco.md", "личный бот, один человек", "Худшее, что может случиться: пропадёт запись", (run / "request.md").read_text(encoding="utf-8").strip(), (run / "scenarios.md").read_text(encoding="utf-8").strip()):
+            self.assertIn(part, said)
 
 
 class Limits(Case):
@@ -2505,7 +2587,7 @@ class Memory(Case):
         run = self.start("--loop")                                # Codex still looks, or it cannot, and then somebody else has to
         self.call("prepare", run, "opus")
         self.call("reviewed", run, "opus", "--findings", "0")
-        self.assertEqual(now(), ["1-review", "2-triage", "3-fix"])
+        self.assertEqual(now(), ["1-review"])
         self.commit()
         self.put("app.py", "def total(a):\n    return sum(a) + 2\n")
         self.put("docs/spec.md", "rule\n")
