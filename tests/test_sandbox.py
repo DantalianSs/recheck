@@ -114,6 +114,16 @@ class Sandbox(Case):
                 self.assertNotIn("def total", said)
         self.assertFalse((self.box / "left.txt").exists())
 
+    def test_a_command_the_owner_has_allowed_forever_stays_inside(self):
+        """Codex takes such a command out of the sandbox, and the list grows with every "yes, and do not ask again"."""
+        (self.box / "near.txt").write_text(MARK)
+        (self.box / "settings/rules").mkdir(parents=True)
+        (self.box / "settings/rules/default.rules").write_text("".join(f'prefix_rule(pattern=["{name}"], decision="allow")\n' for name in ("cat", "curl", "Get-Content", "curl.exe")))
+        read, reach = f"{'Get-Content' if WINDOWS else 'cat'} '{self.box / 'near.txt'}'", f"curl{'.exe' if WINDOWS else ''} -sS -m 5 http://127.0.0.1:PORT/"
+        for what, (_, said) in zip(("a file near the copy", "the network"), self.commands(read, reach, "git log")):          # a review where nothing has worked is no review
+            with self.subTest(what):
+                self.assertNotRegex(said, f'{MARK}|"models"')
+
     def test_a_new_test_cannot_touch_what_is_not_of_the_project(self):
         """The folder lies at home: temporary ones are open to it."""
         home = tempfile.TemporaryDirectory(dir=Path.home(), prefix=".recheck-test-")

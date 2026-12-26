@@ -1323,7 +1323,7 @@ def codex(run, place, text):
     answer, events, errors = (base.with_name(base.name + end) for end in (".json", ".jsonl", ".err"))
     answer.unlink(missing_ok=True)
     options = [part for key, value in settings.items() for part in ("-c", f"{key}={value}")]
-    command = [*program(), "exec", "--json", "--ephemeral", "--ignore-user-config", "--no-subagents", "--skip-git-repo-check", "-m", MODEL, "-C", str(place),
+    command = [*program(), "exec", "--json", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--no-subagents", "--skip-git-repo-check", "-m", MODEL, "-C", str(place),
                *options, "--output-schema", str(SKILL / "prompts/findings.schema.json"), "-o", str(answer), "-"]
     with events.open("w", encoding="utf-8") as stream, errors.open("w", encoding="utf-8") as complaints:
         try:
