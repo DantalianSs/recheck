@@ -135,7 +135,7 @@ class Case(unittest.TestCase):
         self.git("commit", "-qm", "start")
 
     def call(self, *arguments, code=0, cwd=None):
-        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=180 if WINDOWS else 30)        # only against a command that hangs: a slow machine of GitHub needs more than a minute for a change of 500 files
+        done = subprocess.run([sys.executable, str(SCRIPT), *map(str, arguments)], cwd=cwd or self.root, env=self.env, capture_output=True, text=True, encoding="utf-8", errors="surrogateescape", timeout=30 if LINUX else 180)        # only against a command that hangs: a slow machine of GitHub needs more than a minute for a change of 500 files
         self.assertEqual(done.returncode, done.returncode if code is None else code, f"{arguments[0]}: {done.stdout}\n{done.stderr}")
         return done.stdout + done.stderr
 
@@ -1308,7 +1308,7 @@ class Keys(Case):
     def test_no_text_makes_the_search_hang(self):
         self.project(**{"words.txt": "key" * 150_000 + "=", "rows.json": "[" + '{"key":"a","value":1},' * 60_000 + "]\n", "pairs.txt": "key=" * 100_000 + "?\n" + "key=aaaaaaaaaaaaaaaa&" * 20_000 + "?\n", "begins.txt": ("-----BEGIN " + "PRIVATE KEY-----\n") * 5000 + "Name: a: B: c: D: e\n" * 5000, "urls.txt": "".join(f"db://a:{word * 60}!@\n" for word in ("пароль", "my", "password", "x", "__"))})
         self.put("new.py")
-        self.start()                                              # "call" gives every command half a minute
+        self.start()                                              # "call" gives no command more than that
 
     @unittest.skipIf(WINDOWS, "there a script cannot stand in for git")
     def test_a_failed_search_for_keys_is_not_silent(self):
