@@ -2715,6 +2715,7 @@ class Itself(Case):
         own = self.box / "own"
         own.mkdir()
         self.git("init", "-q", cwd=own)
+        self.git("config", "maintenance.auto", "false", cwd=own)          # after a commit git may clean up in the background, and its lock comes and goes
         (own / "a.txt").write_text("a")
         self.commit(cwd=own)
 

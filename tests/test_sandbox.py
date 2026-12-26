@@ -282,7 +282,7 @@ class Fence(Case):
         door.bind("\0" + name)
         door.listen()
         ask = "python3 -c \"import socket as s; a = s.socket(s.AF_UNIX); a.bind(chr(0) + 'own-NAME'); a.listen(); s.socket(s.AF_UNIX).connect(chr(0) + 'own-NAME'); print('its own answers'); s.socket(s.AF_UNIX).connect(chr(0) + 'NAME'); print('that of others too')\"".replace("NAME", name)
-        said = self.inside(ask)[1]
+        said = self.inside(ask)[1].splitlines()                   # an error may show the line of the program itself
         self.assertIn("its own answers", said)
         if ctypes.CDLL(None).syscall(ctypes.c_long(444), None, ctypes.c_size_t(0), ctypes.c_long(1)) >= 6:           # the version of landlock
             self.assertNotIn("that of others too", said)
