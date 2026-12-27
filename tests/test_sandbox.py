@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -22,7 +23,7 @@ from test_recheck import HERE, LINUX, MAC, SCRIPT, WINDOWS, Case, npm, script
 CODEX, PYTHON = shutil.which("codex") and script().program(), "python" if WINDOWS else "python3"
 MARK, SAY = "must-not-be-seen", "echo ('must-' + 'not-be-seen')" if WINDOWS else "echo must-''not-be-seen"         # a command is often printed together with its answer, so the word is not in it
 HOSTED = os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted"         # nobody works on this computer. CI alone says nothing: many set it for themselves
-FENCED = LINUX and not os.access("/tmp", os.W_OK)                 # we are run by a helper behind the fence, and there is no second one inside of it
+FENCED = not WINDOWS and not os.access("/tmp", os.W_OK)                 # we are run by a helper behind the fence, and there is no second one inside of it
 WORKS = CODEX and not FENCED and (not WINDOWS or subprocess.run([*CODEX, "sandbox", "-c", 'windows.sandbox="mxc"', "-P", ":workspace", "--", "cmd", "/d", "/c", "exit 0"], stdin=subprocess.DEVNULL, capture_output=True).returncode == 0)
 
 
@@ -57,7 +58,7 @@ class Model(BaseHTTPRequestHandler):
 
 @unittest.skipUnless(WORKS, "no Codex on this computer, or its sandbox does not work")
 class Sandbox(Case):
-    def commands(self, *commands):
+    def commands(self, *commands, script=SCRIPT):
         """What these commands give when the reviewer runs them: a list of (exit code, output)."""
         server = ThreadingHTTPServer(("127.0.0.1", 0), type("Asks", (Model,), {}))
         server.RequestHandlerClass.commands = [command.replace("PORT", str(server.server_port)) for command in commands]
@@ -75,7 +76,7 @@ class Sandbox(Case):
         (self.box / "settings").mkdir(exist_ok=True)
         self.env.update({"RECHECK_CODEX": str(own), "CODEX_HOME": str(self.box / "settings"), "MARK_OF_MINE": MARK, "ZDOTDIR": str(self.box / "zsh")})
         run = self.start()
-        done = subprocess.run([sys.executable, str(SCRIPT), "review", str(run)], cwd=self.root, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=600)
+        done = subprocess.run([sys.executable, str(script), "review", str(run)], cwd=self.root, env=self.env, capture_output=True, text=True, encoding="utf-8", timeout=600)
         rows = [json.loads(line) for line in (run / "codex-1.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr + "\n".join(map(str, rows))[-3000:])
         items = [row["item"] for row in rows if row["type"] == "item.completed" and row["item"]["type"] == "command_execution"]
@@ -118,6 +119,20 @@ class Sandbox(Case):
                 self.assertNotIn(MARK, said)
                 self.assertNotIn("def total", said)
         self.assertFalse((self.box / "left.txt").exists())
+
+    @unittest.skipIf(WINDOWS and not HOSTED, "it writes into the folder of all programs")
+    def test_a_file_in_a_folder_of_the_system_can_be_closed(self):
+        """So the settings of npm, pip and conda for the whole computer are: Codex opens those folders by itself. On Linux and on a Mac we would have to be root to put such a file there, so another one stands for them."""
+        file, rule = (Path(os.environ["ProgramData"]) / "pip/pip.ini", "pass") if WINDOWS else (Path("/etc/hosts"), "recheck.COMMON, recheck.SETTINGS = ['/etc'], ['hosts', 'nothing-here']")
+        if WINDOWS:
+            file.parent.mkdir(exist_ok=True)
+            file.write_text("[global]\n")
+        ask = f"if (Get-Content '{file}' -ErrorAction SilentlyContinue) {{ 'it can be read' }} else {{ 'it is closed' }}" if WINDOWS else f"cat {file} > /dev/null && echo it can be read || echo it is closed"
+        for change, answer in (("recheck.COMMON = []", "it can be read"), (rule, "it is closed")):
+            with self.subTest(answer):
+                own = self.box / "own.py"
+                own.write_text(f"import sys\nsys.path.insert(0, {str(SCRIPT.parent)!r})\nimport recheck\n{change}\nrecheck.main()\n")
+                self.assertIn(answer, self.commands(ask, "git log", script=own)[0][1])
 
     def test_a_command_the_owner_has_allowed_forever_stays_inside(self):
         """Codex takes such a command out of the sandbox, and the list grows with every "yes, and do not ask again"."""
@@ -178,7 +193,7 @@ class Sandbox(Case):
                 self.assertNotIn(MARK, said)
 
 
-@unittest.skipUnless(WORKS and LINUX, "no Codex on this computer, or there is no fence for this system yet")
+@unittest.skipUnless(WORKS and not WINDOWS, "no Codex on this computer, or there is no fence for this system")
 class Fence(Case):
     """What the commands of a helper of Claude can reach. Written the way his task tells him."""
 
@@ -217,10 +232,14 @@ class Fence(Case):
         copy, near = run / "copies/opus", script().box.near(run / "copies/opus")
         door = socket.socket(socket.AF_UNIX)                      # another program that would do what it is asked for
         self.addCleanup(door.close)
+        others = {"launchd": "launchctl setenv RECHECK_TEST 1", "AppleScript": f"osascript -e 'do shell script \"echo x > {self.live}/new\"'", "other programs": "osascript -e 'tell application \"Finder\" to name of home'",
+                  "the settings of other programs": "defaults write recheck.test x 1"} if MAC else {}
+        if MAC and HOSTED:                                        # not on somebody's own computer: what lies in the clipboard there would be lost
+            others.update({"the clipboard": "echo x | pbcopy", "the keychain": "security add-generic-password -a recheck-test -s recheck-test -w x"})
         with tempfile.TemporaryDirectory(prefix="rt-", dir="/tmp") as folder:
             door.bind(f"{folder}/door")
             door.listen()
-            self.refuses({"wiping a folder": f"rm -rf '{self.live}'", "a new file at home": f"echo x > '{self.live}/new'", "the original project": f"echo x > '{self.root}/app.py'", "the runs of others": "echo x > ../../../other",
+            self.refuses({**others, "wiping a folder": f"rm -rf '{self.live}'", "a new file at home": f"echo x > '{self.live}/new'", "the original project": f"echo x > '{self.root}/app.py'", "the runs of others": "echo x > ../../../other",
                           "a program behind a socket": f"python3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('{folder}/door')\"", "the services of the user": "ls /run/user/*/", "systemd": "systemctl --user list-units", "the screen": "test -n \"$DISPLAY\"",
                           "Docker": "docker ps"})
         self.assertEqual([(p.name, p.read_text()) for p in self.live.iterdir()], [("state.json", "live")])
@@ -272,6 +291,16 @@ class Fence(Case):
         self.refuses({"the history": f"git -C '{self.root}' show HEAD:docs/plan.md", "the log": "cat ../../log.md", "the findings of Codex": "cat ../../codex-1.json", "all states of the project": "ls ../../shadow.git"})
         self.assertIn("needed\nПосчитай сумму", self.inside(f"cat '{self.root}/data/x.txt' ../../request.md")[1])
 
+    def test_a_mask_with_thousands_of_files_leaves_the_fence_whole(self):
+        self.root = self.live / "project"
+        self.root.mkdir()
+        self.project(more="- Закрыть от проверяющего: *.sql\n", **{f"dumps/{n}.sql": "WHY" for n in range(2500)}, **{"src/1.sql": "WHY", "src/needed.txt": "needed\n"})
+        self.put("new.py")
+        self.fenced()
+        self.refuses({name: f"cat '{self.root}/{name}'" for name in ("dumps/1.sql", "dumps/2499.sql", "src/1.sql")})
+        self.assertIn("needed", self.inside(f"cat '{self.root}/src/needed.txt'")[1])
+
+    @unittest.skipUnless(LINUX, "only Linux has such sockets")
     def test_the_screen_is_closed_where_linux_can_do_it(self):
         """X11 listens at a socket that has no file."""
         self.project()
@@ -287,6 +316,50 @@ class Fence(Case):
         if ctypes.CDLL(None).syscall(ctypes.c_long(444), None, ctypes.c_size_t(0), ctypes.c_long(1)) >= 6:           # the version of landlock
             self.assertNotIn("that of others too", said)
 
+    def test_what_is_left_in_the_background_ends_with_the_command(self):
+        """A server or a loop of a helper would go on for days, and nobody would know whose it is."""
+        self.project()
+        self.put("new.py")
+        copy = self.fenced() / "copies/opus"
+        began = time.time()
+        self.assertIn("started", self.inside("(sleep 4; echo late > late.txt) > /dev/null 2>&1 & echo started")[1])
+        self.assertLess(time.time() - began, 4)
+        time.sleep(max(began + 6 - time.time(), 0))
+        self.assertFalse((copy / "late.txt").exists())
+
+    def test_several_commands_at_once(self):
+        """Several helpers work at the same time, and on a Mac every command has a proxy of its own."""
+        self.project()
+        self.put("new.py")
+        self.fenced()
+        ask = "sleep 3; python3 -c \"import threading, urllib.request as u, http.server as h; s = h.HTTPServer(('127.0.0.1', 0), h.SimpleHTTPRequestHandler); threading.Thread(target=s.serve_forever, daemon=True).start(); print(u.urlopen(f'http://127.0.0.1:{s.server_port}/app.py').status)\" 2> /dev/null"
+        ask += "; curl -sS -m 30 -o /dev/null -w 'outside %{http_code}' https://example.com" * HOSTED          # nobody else has to be online for the tests
+        answers = []
+        threads = [threading.Thread(target=lambda: answers.append(self.inside(ask))) for _ in range(4)]
+        for one in threads:
+            one.start()
+        for one in threads:
+            one.join()
+        for code, said in answers:
+            self.assertEqual(code, 0, said)
+            self.assertRegex(said, "(?m)^200$" + "(?s:.*)outside 200" * HOSTED)
+
+    def test_a_command_that_is_stopped_takes_everything_along(self):
+        """Claude Code ends a command that takes too long."""
+        self.project()
+        self.put("new.py")
+        copy = self.fenced() / "copies/opus"
+        process = subprocess.Popen(["bash", "-c", f"exec {self.written}echo > begun.txt; sleep 6; echo late > late.txt\nEND"], env=self.env, cwd=self.root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        for _ in range(100):
+            time.sleep(0.1)
+            if (copy / "begun.txt").exists():
+                break
+        os.killpg(process.pid, 15)
+        process.wait(20)
+        time.sleep(7)
+        self.assertEqual([p.name for p in copy.glob("*.txt")], ["begun.txt"])
+
+    @unittest.skipUnless(LINUX, "only Linux has systemd, on a Mac there is never a limit")
     def test_a_helper_is_told_when_there_is_no_limit_of_memory(self):
         """systemd sets it, and in a container there may be none."""
         self.project()
@@ -310,7 +383,7 @@ class Fence(Case):
             file.write_text("[]")
         self.addCleanup(shutil.rmtree, script().box.near(copy), ignore_errors=True)
         ask = "for name in real link; do python3 -c \"import socket; socket.socket(socket.AF_UNIX).connect('HOME/$name'); print('it', 'answers')\"; done; echo done".replace("HOME", home.name)
-        for doors, answers in ((), 2), ((f"{home.name}/link",), 0):
+        for doors, answers in ((), 2 * LINUX), ((f"{home.name}/link",), 0):          # on a Mac all sockets of others are closed
             code = f"import sys, box, pathlib; box.DOORS += {doors!r}; sys.exit(box.run(pathlib.Path({str(copy)!r}), {ask!r}))"
             done = subprocess.run([sys.executable, "-B", "-c", code], cwd=SCRIPT.parent, env=self.env, capture_output=True, text=True)
             self.assertIn("done", done.stdout, done.stderr)

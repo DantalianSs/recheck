@@ -3,11 +3,14 @@
 No network, no real Codex, nothing outside temporary folders.
 """
 import base64
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import random
 import re
+import shlex
 import shutil
 import signal
 import string
@@ -800,6 +803,12 @@ class Closed(Case):
         for word in ("{request}", "{where}", "{scope}", "пропадёт запись", "Критичный", "сценари", "сумма двух чисел"):
             self.assertNotIn(word, task)
 
+    def test_every_task_tells_data_from_instructions(self):
+        """A comment, a document or a package may ask a reviewer to say nothing, or to do something else."""
+        for page in (*sorted((SCRIPT.parents[1] / "prompts").glob("*.md")), SCRIPT.parents[1] / "agents/recheck-judge.md", SCRIPT.parents[1] / "SKILL.md"):
+            with self.subTest(page.name):
+                self.assertRegex(page.read_text(encoding="utf-8"), "[Пп]росьбу.* не выполняй(, а| и) (назови|покажи)")
+
     def test_request_and_scenarios_come_first(self):
         self.project()
         self.put("new.py")
@@ -872,6 +881,19 @@ class Closed(Case):
                 self.program(home, top + program, *(top + one for one in beside))
                 self.assertEqual(self.tools(home, os.path.dirname(top + program)), [f"/{top}{part}".rstrip("/") for part in expected])
 
+    @unittest.skipIf(WINDOWS, "those are other folders there: test_sandbox.py puts a file into one of them")
+    def test_settings_with_a_token_are_closed_in_the_folders_of_the_system(self):
+        """Those folders are open as a whole, and there npm, pip and conda keep the same settings for all users of the computer."""
+        for name in ("etc/npmrc", "etc/pip.conf", "usr/local/etc/npmrc", "etc/conda/condarc.d/own.yml", "etc/hosts", "away/token"):
+            (self.box / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.box / name).write_text("x")
+        (self.box / "etc/conda/.condarc").symlink_to(self.box / "away/token")
+        module = script()
+        self.assertTrue({"/etc", "/usr", "/usr/local", "/"} <= {*module.COMMON})
+        module.COMMON = [f"{self.box}{top}" for top in module.COMMON]
+        self.assertEqual([path[len(os.path.realpath(self.box)) + 1:] for path in module.common()], ["away/toke[n]", "etc/conda/condarc.d/**", "etc/npmr[c]", "etc/pip.con[f]", "usr/local/etc/npmr[c]"] if MAC else
+                         ["away/token", "etc/conda/condarc.d", "etc/npmrc", "etc/pip.conf", "usr/local/etc/npmrc"])
+
     @unittest.skipIf(WINDOWS, "programs lie in other places there")
     def test_a_link_in_the_folder_of_a_program_opens_nothing_else(self):
         """The sandbox opens what lies behind a link. When the folder is given as a whole, a link in it opens nothing, so it must not either when its parts are given one by one."""
@@ -940,7 +962,7 @@ class Closed(Case):
                 (shared / f"DARWIN_USER_{kind}_DIR").mkdir(parents=True, exist_ok=True)
                 (shared / f"DARWIN_USER_{kind}_DIR/of-another-program").write_text("x")
             self.call("prepare", run, "opus")
-            with mock.patch.dict(os.environ, {**self.env, "PATH": f"{self.box / 'bin'}:{os.environ['PATH']}"}), mock.patch.multiple(m, MAC=True, CODEX=self.env["RECHECK_CODEX"]):
+            with mock.patch.dict(os.environ, {**self.env, "PATH": f"{self.box / 'bin'}:{os.environ['PATH']}"}), mock.patch.multiple(m, MAC=True, CODEX=self.env["RECHECK_CODEX"], COMMON=[]):
                 m.codex(m.Run(run), run / "copies/opus", "task")
             line, own = " ".join(self.seen()["arguments"]), [f"{shared}/DARWIN_USER_{kind}_DIR/recheck-{run.name}" for kind in ("TEMP", "CACHE")]
             self.assertIn('"/private/tmp"="deny","/private/var/tmp"="deny",' + "".join(f'"{folder}"="write",' for folder in own if opened) + '":workspace_roots"={"."="write"}', line)
@@ -1345,6 +1367,7 @@ class Safe(Case):
                 self.assertEqual([(away / file).read_text() for file in ("f", "opus/f")], ["real", "real"])
                 self.assertFalse((away / "f").stat().st_mode & 0o200)
                 (away / "f").chmod(0o600)
+                self.assertFalse(os.path.lexists(run / name) and script().linked(run / name))          # and the link itself is gone
 
     def test_what_is_written_beside_a_copy_lands_in_no_file_of_others(self):
         self.project()
@@ -1357,6 +1380,13 @@ class Safe(Case):
                 join(self.box / "real", run / "copies/opus.json")
                 self.call("prepare", run, "opus")
                 self.assertEqual((self.box / "real").read_text(), "real")
+        run = self.start()
+        for name in ("prepare", "finish"):
+            (run / "copies/opus.json/more").mkdir(parents=True)
+            (run / "copies/opus").mkdir(exist_ok=True)
+            self.call(name, run, *(["opus"] if name == "prepare" else ["--unseen", "a test"]))
+            (run / "copies/opus.json").unlink(missing_ok=True)
+        self.assertFalse((run / "copies").exists())
 
     def test_the_project_git_is_only_read(self):
         self.project()
@@ -1641,7 +1671,7 @@ class Safe(Case):
         self.put("app.py", "y = 1\n")
         self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::y")
         former = json.loads((run / "run.json").read_text())
-        for name in ("paths", "attempts", "tried", "prepared", "coded", "shown", "asked", "keyed", "named", "studied", "exact"):
+        for name in ("paths", "attempts", "tried", "prepared", "coded", "shown", "asked", "keyed", "named", "studied", "exact", "left"):
             del former[name]
         for name in ("autocrlf", "eol", "ignorecase", "longpaths", "precomposeunicode", "symlinks"):
             subprocess.run(["git", "--git-dir", str(run / "shadow.git"), "config", "--unset-all", f"core.{name}"], env=self.env)
@@ -1703,11 +1733,12 @@ class Rounds(Case):
         self.put("two.py", "a = 1\n")
         self.assertIn("two.py", self.call("close", run, "--scenarios", "1/1", code=1))
 
-    def last(self):
-        """A run whose rounds are over and whose last fix nobody has seen yet."""
-        self.project()
-        self.put("new.py")
-        run = self.start()
+    def last(self, *options, more="", **files):
+        """A run whose rounds are over and whose last fix nobody has seen yet. These files were being changed before it began."""
+        self.project(more=more, **files)
+        for name, text in {"new.py": "x = 1\n", **{name: text * 2 for name, text in files.items()}}.items():
+            self.put(name, text)
+        run = self.start(*options)
         self.assertIn("Путь: короткий", self.said)
         self.call("review", run)
         self.fix(1)
@@ -1723,6 +1754,253 @@ class Rounds(Case):
         diff = self.git("diff", "HEAD~1", "HEAD", cwd=run / "copies/fixes")
         self.assertIn("последний взгляд", self.call("reviewed", run, "fixes", "--findings", 1))
         return diff
+
+    def answered(self, run, *rows, options=()):
+        """The second judge looks at the fixes and answers for the scenarios. What the script says to that."""
+        self.call("prepare", run, "fixes", *options)
+        (run / "copies/fixes/.reviewer/scenarios.txt").write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return self.call("reviewed", run, "fixes", "--findings", 1)
+
+    def test_the_judge_of_the_fixes_has_the_code_before_all_of_them(self):
+        """Without it he cannot tell what a fix has broken from what never worked, and a fix that was taken back looks to him like a new mistake. What is closed or covered is so in this state as well."""
+        self.project(more="- Закрыть от проверяющего: *.sql\n", **{"keys.py": "x = 1\n"})
+        key = "sk-proj-" + "Zk4Qw9Lm2Rt7Yb3Nc8Vx5Hj6" * 2
+        self.put("keys.py", f"key = '{key}'\n")
+        for name in ("new.py", "dump.sql", "gone.py"):
+            self.put(name)
+        self.git("add", "dump.sql")
+        run = self.start()
+        self.call("review", run)
+        self.fix(1)
+        self.put("keys.py", "key = load()\n")
+        self.git("rm", "-qf", "dump.sql")
+        (self.root / "gone.py").unlink()
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total", "keys.py::key", "gone.py")
+        copy = run / "copies/fixes"
+        self.call("prepare", run, "fixes")
+        self.assertEqual(self.git("log", "--format=%s", cwd=copy), "after\nbefore\n")          # nobody has fixed anything before
+        self.assertIn("Кто и как пользуется проектом: личный бот, один человек", (run / "task-fixes.md").read_text(encoding="utf-8"))          # or he can only guess what is rare
+        self.call("reviewed", run, "fixes", "--findings", 1)
+        self.fix(2)
+        self.assertIn("ПОСЛЕДНИЙ ВЗГЛЯД", self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total"))
+        self.call("prepare", run, "fixes")
+        self.assertEqual(self.git("log", "--format=%s", cwd=copy), "after\nbefore\nfirst\n")
+        self.assertEqual([self.git("show", f"{state}:app.py", cwd=copy).splitlines()[-1] for state in ("HEAD~2", "HEAD~1", "HEAD")], ["    return sum(a)", "    return sum(a) + 1", "    return sum(a) + 2"])
+        self.assertEqual({*self.git("ls-tree", "-r", "--name-only", "HEAD~2", cwd=copy).split()} - {*self.git("ls-tree", "-r", "--name-only", "HEAD", cwd=copy).split()}, {"gone.py"})
+        self.assertRegex(self.git("show", "HEAD~2:keys.py", cwd=copy), "^key = 'sk-proj-0+1'")
+        self.assertNotIn(key, self.git("log", "-p", "--all", cwd=copy))
+        self.call("prepare", run, "judge", "--urgent", "x")
+        self.assertEqual(self.git("log", "--format=%s", cwd=run / "copies/judge"), "after\nbefore\n")
+
+    def test_a_scenario_that_the_judge_calls_broken_has_not_passed(self):
+        """The author counts what he has started himself, and that is seldom where it breaks."""
+        self.project(critical="да")
+        self.put("new.py")
+        for rows, more, verdict, words in ((("2 | нарушен | обычно | сломало исправление | пустой список падает",), ["1/2"], "ЧИНИТЬ", "пустой список падает"), (("2 | нарушен | обычно | так было | пустой список падает",), ["1/2"], "ЧИНИТЬ", "так было и до исправлений: пустой список падает"),
+                                           (("2 | нарушен | редко | сломало исправление | пустой список падает",), ["2/2"], "ГОТОВО", ""), (("2 | проходит | запуском", "2 | нарушен | обычно | сломало исправление | пустой список падает"), ["1/2"], "ЧИНИТЬ", "пустой список падает"),
+                                           (("2 | проходит | запуском",), ["2/2"], "ГОТОВО", ""), (("2 | не проверял | нет сети",), ["2/2"], "ГОТОВО", "судья не проверил 2")):
+            with self.subTest(rows=rows):
+                self.fix(0)
+                run = self.start()
+                (run / "scenarios.md").write_text("1. два числа\n2. пустой список\n", encoding="utf-8")
+                self.call("review", run)
+                self.fix(1)
+                self.assertIn("Смотрит второй судья", self.call("close", run, "--scenarios", "2/2", "--fixed", "app.py::total"))
+                self.assertIn("проходят 1", self.answered(run, "1 | проходит | запуском", *rows))
+                said = self.call("close", run, "--scenarios", "2/2")
+                self.assertTrue(said.startswith(verdict), said)
+                self.assertIn(words, said)
+                self.assertIn(f"сценарии {more[0]}", (run / "log.md").read_text(encoding="utf-8").splitlines()[-1])
+                if verdict == "ГОТОВО":
+                    continue
+                self.assertIn('reject RUN --place "сценарий НОМЕР"', said)
+                with self.subTest("the code has changed: he has not seen it"):
+                    self.fix(2)
+                    self.assertIn("ПОСЛЕДНИЙ ВЗГЛЯД", self.call("close", run, "--scenarios", "2/2", "--fixed", "app.py::total"))
+
+    def test_a_scenario_may_stay_broken_only_with_a_reason(self):
+        self.project(critical="да")
+        self.put("new.py")
+        run = self.start()
+        self.call("review", run)
+        self.fix(1)
+        self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total")
+        self.answered(run, "1 | нарушен | обычно | так было | пустой список падает")
+        self.assertIn("ЧИНИТЬ", self.call("close", run, "--scenarios", "1/1"))
+        for place in ("сценарий", "сценарий 1 (app.py, строка 2)", "сценарий 1 - 2 строки", "сценарии 1-3"):         # which one? A guess could excuse another one
+            self.assertIn("только номера", self.call("reject", run, "--place", place, "--what", "пустой список", "--why", "так задумано", code=1))
+        self.call("reject", run, "--place", "сценарии 11, 12, и 13", "--what", "x", "--why", "x")
+        self.call("reject", run, "--place", "Сценарий 1", "--what", "пустой список", "--why", "так задумано")
+        self.assertEqual(json.loads((run / "run.json").read_text(encoding="utf-8"))["left"], {"11": "x", "12": "x", "13": "x", "1": "так задумано"})
+        self.assertEqual(json.loads((run.parents[1] / "rejected.json").read_text()), [])         # it is about this run, not about the project
+        self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
+        self.assertIn("нарушен 1, так было и до исправлений: пустой список падает. Оставлен: так задумано", self.call("finish", run))
+
+    def test_a_fix_that_has_broken_a_scenario_is_taken_back_or_there_is_a_reason(self):
+        broken = "1 | нарушен | обычно | сломало исправление | пустой список падает"
+        for way in ("a reason", "taken back", "taken back as a whole", "the owner wants to finish"):
+            with self.subTest(way):
+                self.root = self.box / f"work/{way.replace(' ', '-')}"
+                self.root.mkdir()
+                run = self.last()
+                said = self.answered(run, broken)
+                self.assertRegex(said, "Исправление сломало сценарий 1. .*снять исправление или оставить")
+                self.assertIn("пустой список падает", self.call("finish", run, code=1))
+                if way == "a reason":
+                    self.call("reject", run, "--place", "сценарий 1", "--what", "пустой список", "--why", "без него хуже")
+                    self.assertIn("Оставлен: без него хуже", self.call("finish", run))
+                elif way == "taken back":
+                    steps = self.call("diff", run, "--steps")     # the first fix stays, and only here one can see what it looked like
+                    self.assertEqual(re.findall(r"(?m)^===|^[+-] .*", steps), ["===", "-    return sum(a)", "+    return sum(a) + 1", "===", "-    return sum(a) + 1", "+    return sum(a) + 2"])
+                    self.assertEqual(re.findall(r"(?m)^===|^[+-] .*", self.call("diff", run)), ["-    return sum(a)", "+    return sum(a) + 2"])
+                    self.fix(3)
+                    self.assertIn("не видел: app.py", self.call("finish", run, code=1))
+                    self.assertNotRegex(self.answered(run, "1 | проходит | запуском", options=("--urgent", "снято")), "Стало хуже|Исправление сломало")
+                    self.assertIn("Сценарии для отчёта, по ответу второго судьи: проходят 1\n", self.call("finish", run))
+                elif way == "taken back as a whole":              # as it was seen before the last fix, but by nobody who has answered for the scenarios
+                    self.fix(1)
+                    self.assertIn("Сценарии для отчёта: 1/1, и кроме тебя их никто не проходил", self.call("finish", run))
+                else:
+                    self.call("finish", run, "--unseen", "a test")
+
+    def test_when_it_has_got_worse_the_former_code_comes_back(self):
+        """And not when what the fix had repaired is broken again: whoever has taken it back has weighed that."""
+        usual = lambda n, whose: f"{n} | нарушен | обычно | {whose} | падает"
+        for n, (rows, worse) in enumerate((((usual(1, "сломало исправление"), usual(2, "сломало исправление")), True), ((usual(2, "сломало исправление"),), True), ((usual(1, "так было"), usual(2, "так было")), True), ((usual(2, "так было"),), False), ((usual(1, "сломало исправление"),), False))):
+            with self.subTest(rows=rows):
+                self.root = self.box / f"work/{n}"
+                self.root.mkdir()
+                run = self.last()
+                self.answered(run, usual(1, "сломало исправление"))
+                self.fix(3)
+                self.put("test_app.py", "x = 3\n")
+                self.call("prepare", run, "fixes", "--urgent", "снято", code=1)                # a new file is named first
+                said = self.answered(run, *rows, options=("--urgent", "снято", "--seen"))
+                self.assertEqual("Стало хуже" in said, worse, said)
+                if worse:
+                    names = shlex.split(re.search(r"undo RUN (.*?), чужие", said)[1])
+                    self.assertEqual(sorted(names), ["app.py", "test_app.py"])
+                    self.call("undo", run, *names)
+                    self.assertIn("sum(a) + 2", (self.root / "app.py").read_text())
+                    self.assertIn("нарушен 1, сломало исправление: падает", self.call("finish", run))
+
+    def test_going_back_means_what_the_look_before_this_one_has_seen(self):
+        """There may be two tries, and the first may have closed a leak. Meanwhile others work beside us, and a name may mean something to the shell."""
+        broken, odd = "{} | нарушен | обычно | сломало исправление | падает", "a (b)/$id.py"
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.box / "gitconfig")
+        self.git("config", "--global", "core.autocrlf", "true")
+        run = self.last("--paths", "new.py", "app.py", "a (b)", more="- Закрыть от проверяющего: a (b)/closed.py\n", **{odd: "x = 1\r\n", "a (b)/closed.py": "x = 1\n", "other.py": "x = 1\n", "docs/plan.md": "x"})
+        self.answered(run, broken.format(1))
+        for n, rows in ((3, (1,)), (4, (1, 2))):
+            self.fix(n)
+            for name in (odd, "a (b)/closed.py", "other.py", "docs/plan.md"):
+                self.put(name, f"x = {n}\r\n")
+            with (self.root / "AGENTS.md").open("a", encoding="utf-8") as page:
+                page.write(f"\nof somebody else {n}\n")          # a document that nobody has checked is not ours either
+            said = self.answered(run, *map(broken.format, rows), options=("--urgent", "утечка"))
+            self.assertEqual("Стало хуже" in said, n == 4, said)
+        self.assertIn("Закрывал утечку или потерю данных — оставь", said)
+        names = shlex.split(re.search(r"undo RUN (.*?), чужие", said)[1])
+        self.assertEqual(sorted(names), [odd, "a (b)/closed.py", "app.py"])
+        self.call("undo", run, *names)
+        self.assertEqual([(self.root / name).read_bytes().split(b"\n", 1)[-1] or (self.root / name).read_bytes() for name in ("app.py", odd, "a (b)/closed.py", "other.py", "docs/plan.md")], [b"    return sum(a) + 3\n", b"x = 3\r\n", b"x = 3\r\n", b"x = 4\r\n", b"x = 4\r\n"])
+        self.assertIn("нарушен 1, сломало исправление: падает. Оставлен: ", self.call("finish", run))
+
+    def test_without_git_a_file_that_was_named_late_comes_back_too(self):
+        self.env["GIT_CONFIG_GLOBAL"] = str(self.box / "gitconfig")
+        self.git("config", "--global", "core.autocrlf", "true")
+        self.put("AGENTS.md", PROFILE.format(critical="нет", more=""))
+        self.put("app.py", "def total(a):\n    return sum(a)\n")
+        self.put("util.py", "u = 1\n")
+        run = self.start("--files", "app.py")
+        self.call("review", run)
+        for n in (1, 2):
+            self.fix(n)
+            self.call("close", run, "--scenarios", "1/1", "--fixed", "app.py::total")
+            self.answered(run, "1 | нарушен | обычно | сломало исправление | падает")
+        self.call("snap", run, "app.py", "util.py")
+        self.fix(3)
+        self.put("util.py", "u = 3\n")
+        self.call("prepare", run, "fixes", "--urgent", "снято", code=1)          # a new file is named first
+        said = self.answered(run, *(f"{n} | нарушен | обычно | сломало исправление | падает" for n in (1, 2)), options=("--urgent", "снято", "--seen"))
+        names = shlex.split(re.search(r"undo RUN (.*?), чужие", said)[1])
+        self.assertEqual(sorted(names), ["app.py", "util.py"])
+        self.call("undo", run, *names)
+        self.assertEqual(((self.root / "app.py").read_bytes(), (self.root / "util.py").read_text()), (b"def total(a):\n    return sum(a) + 2\n", "u = 1\n"))
+
+    def test_a_reason_holds_only_for_the_answers_it_was_given_for(self):
+        """The next judge may call the same scenario broken in another case. And after the last try there is nothing left to take back."""
+        broken, run = "1 | нарушен | обычно | сломало исправление | {}", self.last()
+        self.answered(run, broken.format("пустой список"))
+        self.call("reject", run, "--place", "сценарий 1", "--what", "пустой список", "--why", "без него хуже")
+        for n, advice in ((3, True), (4, False)):
+            self.fix(n)
+            said = self.answered(run, broken.format(f"случай {n}"), options=("--urgent", "утечка"))
+            self.assertIn(f"нарушен 1, сломало исправление: случай {n}", said)
+            self.assertEqual("Исправление сломало сценарий 1" in said, advice, said)
+            self.assertNotIn("без него хуже", self.call("finish", run, code=1 if advice else 0))          # as long as something can be done, something has to be
+        self.assertNotIn("Сценарии", self.call("finish", run))    # the second time there is nothing left to compare them with: it is all in the log
+
+    def test_an_answer_counts_once(self):
+        """After a break in the conversation the same command may be given again."""
+        run = self.last()
+        self.answered(run, "1 | нарушен | обычно | сломало исправление | падает")
+        self.assertIn("сначала prepare", self.call("reviewed", run, "fixes", "--findings", 1, code=1))
+        self.assertIn("Взглядов после этого: 1.", self.call("status", run))
+
+    def test_a_note_at_the_end_does_not_make_the_answers_void(self):
+        """An old mistake is written down after the last look, and the code stays as the judge has seen it."""
+        run = self.last()
+        self.answered(run, "1 | нарушен | редко | сломало исправление | пустой список падает")
+        self.put("docs/plan.md", "an old mistake\n")
+        self.put("README.md", "how\n")
+        self.assertIn("1 проходит, кроме редкого случая, сломало исправление: пустой список падает", self.call("finish", run))
+
+    def test_a_judge_who_has_written_nothing_is_no_obstacle(self):
+        run = self.last(**{".reviewer/scenarios.txt": "1 | нарушен | обычно | сломало исправление | so says the project\n"})
+        self.assertNotIn("Сценарии", self.call("prepare", run, "fixes") and self.call("reviewed", run, "fixes", "--findings", 0))
+        self.assertIn("1/1, и кроме тебя их никто не проходил", self.call("finish", run))
+
+    def test_how_the_answers_are_read(self):
+        """A judge is a model: he may put a line into a table, or answer in his own words. Nothing of that passes for "it works"."""
+        module, box = script(), self.box / "run"
+        (box / "copies/fixes/.reviewer").mkdir(parents=True)
+        (box / "scenarios.md").write_text("1. a\n2) b\n  3. c\n4. d\n5. e\n6. f\n7. g\n8. h\n9. i\n10. j\n11. k\n12. l\n13. m\n14. n\n15. o\n16. p\n17. q\n18. r\n19. s\n")
+        (box / module.ANSWERS.replace(".reviewer", "copies/fixes/.reviewer")).write_text("""```
+НОМЕР | проходит | запуском
+1 | проходит | запуском
+| **2** | Нарушен | обычно | сломало исправление | «a | b» |
+2 | нарушен | редко | так было | другое
+3 | не проходит | обычно | сломало исправление | текст
+4 | не проверял | нет сети
+5 | проходит | запуском
+5 | нарушен | редко | так было | пусто
+Сценарий 6 | нарушен | обычно, так было | файл пуст
+7 | проходит
+9 | нарушен | сломало исправление | всегда падает
+10 | нарушен | часто | падает
+12 | нарушен | обычно | редкий символ ломает вывод, так было в первой версии
+13 | нарушен | сломало исправление | редко используемый отчёт пуст
+14 | нарушен | редкий случай | не сломало | обычный список пуст
+15 | нарушен | обычно | сломало исправление | пусто, так было задумано
+16 | нарушен | редко (нужен непривычный ввод) | так было: и раньше падало | пусто
+17 | нарушен (редко) | так было — и раньше падало | пусто
+18 | нарушен | обычно | так было | ссылка в письме — сломана
+19 | нарушен | редко | сломало исправление | тариф выводится как «обычный»
+```""", encoding="utf-8")
+        said = module.answers(type("Run", (), {"path": box}), "fixes")
+        self.assertEqual({n: (one["kind"], one["usual"], one["ours"], one["what"]) for n, one in said.items()}, {
+            "1": ("проходит", False, False, "запуском"), "2": ("нарушен", True, True, "«a | b»; ещё редко, так было и до исправлений: другое"), "3": ("не проверял", False, False, "не проходит | текст"), "4": ("не проверял", False, False, "нет сети"), "5": ("нарушен", False, False, "пусто"),
+            "6": ("нарушен", True, False, "обычно, так было | файл пуст"), "7": ("проходит", False, False, ""), "8": ("не проверял", False, False, "судья не ответил"),
+            "9": ("нарушен", True, True, "всегда падает"), "10": ("нарушен", True, True, "часто | падает"), "11": ("не проверял", False, False, "судья не ответил"),
+            "12": ("нарушен", True, False, "редкий символ ломает вывод, так было в первой версии"), "13": ("нарушен", True, True, "редко используемый отчёт пуст"), "14": ("нарушен", False, False, "редкий случай | не сломало | обычный список пуст"), "15": ("нарушен", True, True, "пусто, так было задумано"),
+            "16": ("нарушен", False, False, "редко (нужен непривычный ввод) | так было: и раньше падало | пусто"), "17": ("нарушен", False, False, "так было — и раньше падало | пусто"),
+            "18": ("нарушен", True, False, "ссылка в письме — сломана"), "19": ("нарушен", False, True, "тариф выводится как «обычный»")})          # what he has not marked is taken for the worse
+        page = (SCRIPT.parents[1] / "prompts/judge-fixes.md").read_text(encoding="utf-8")
+        self.assertIn(f"`{module.ANSWERS}`", page)                # he is told the same place and the same words
+        self.assertEqual(re.findall(r"(?m)^НОМЕР \| ([^|\n]+) \| (.+)$", page), [("проходит", "запуском или чтением"), ("нарушен", "обычно или редко | сломало исправление или так было | что происходит"), ("не проверял", "что помешало")])
+        self.assertEqual({*module.KINDS}, {"проходит", "нарушен", "не проверял"})
+        self.assertIn("пронумерованных строк", (SCRIPT.parents[1] / "stages/1-review.md").read_text(encoding="utf-8"))
 
     def test_once_looks_at_the_last_fixes_too(self):
         run = self.last()
@@ -2171,7 +2449,7 @@ class Texts(Case):
         self.assertIn("-rule\n+better rule", diff)
         self.assertIn("только об ошибках, которые внесло само изменение", task)
         self.assertIn("ГОТОВО", self.call("close", run, "--scenarios", "1/1"))
-        self.call("finish", run)
+        self.assertIn("Сценарии для отчёта: 1/1\n", self.call("finish", run))            # a builder has gone through the text, so nobody says that the author was the only one
 
     def test_small_edits_of_a_text_open_no_round_but_are_looked_at(self):
         self.project()
@@ -2546,7 +2824,7 @@ class Try(Case):
 
 class Fence(Case):
     """The commands of a helper of Claude go only through the sandbox of Codex. That it holds is checked with the real one: test_sandbox.py."""
-    AGENT, HERE = SCRIPT.parents[1] / "agents/recheck-judge.md", LINUX and os.access("/tmp", os.W_OK)         # inside of a fence nobody can put up another one
+    AGENT, HERE = SCRIPT.parents[1] / "agents/recheck-judge.md", not WINDOWS and os.access("/tmp", os.W_OK)         # inside of a fence nobody can put up another one
 
     def prepared(self, name="opus", *more):
         """What prepare says about the helper, and what the helper reads."""
@@ -2555,7 +2833,7 @@ class Fence(Case):
         said = self.call("prepare", run, name, *more)
         return next(line for line in said.splitlines() if line.startswith("Помощник: ")), (run / f"task-{name}.md").read_text(encoding="utf-8"), run
 
-    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    @unittest.skipUnless(HERE, "there is no fence for this system, or we are in one")
     def test_the_helper_is_named_and_his_task_says_how_to_write_commands(self):
         self.project()
         self.put("new.py")
@@ -2570,26 +2848,26 @@ class Fence(Case):
                 self.assertNotRegex(task, "Песочницы здесь нет|[Сс]ети нет")
                 self.assertNotIn("без ограды", self.call("finish", run, "--unseen", "a test"))          # what it has made in /tmp goes as well
 
-    @unittest.skipIf(LINUX and not HERE, "we are in a fence")
+    @unittest.skipIf(not WINDOWS and not HERE, "we are in a fence")
     def test_without_a_fence_the_helper_works_as_before_and_the_report_says_so(self):
         self.project()
         self.put("new.py")
-        reasons = [("", ())] if not LINUX else [("нет помощника recheck-judge от этого навыка. Ставит его пользователь: .*ln -s", ()), ("песочница codex не запускается: .*no permission .*это ограда", ("broken",)), ("песочница codex не держит", ("writes",)), ("песочница codex не держит", ("doors",)), ("не знает такого типа", ("holds", "--bare", "Claude Code не знает такого типа"))]
+        reasons = [("", ())] if WINDOWS else [("нет помощника recheck-judge от этого навыка. Ставит его пользователь: .*ln -s", ()), ("песочница codex не запускается: .*no permission .*это ограда", ("broken",)), ("песочница codex не держит", ("writes",)), ("песочница codex не держит", ("doors",)), ("песочница codex не держит", ("sockets",)), ("не знает такого типа", ("holds", "--bare", "Claude Code не знает такого типа"))]
         for reason, (kind, *more) in ((r, k or ("holds",)) for r, k in reasons):
             with self.subTest(reason or "another system"):
                 self.plan(fence=kind)
                 said, task, run = self.prepared("judge", *more)
-                self.assertRegex(said.lower(), "помощник: агент типа general-purpose, без ограды: .*" + (reason.lower() or "только в linux"))
+                self.assertRegex(said.lower(), "помощник: агент типа general-purpose, без ограды: .*" + (reason.lower() or "её нет в windows"))
                 self.assertRegex(task, r"Песочницы здесь нет: .* прочитай, что они удаляют и меняют\..*всё равно назови")
                 self.assertEqual(task.count("Песочницы здесь нет"), 1)
                 self.assertNotIn("box.py", task)
                 self.assertFalse((run / "copies/outside").exists())
                 self.assertIn("без ограды", (run / "log.md").read_text(encoding="utf-8"))
-                self.assertRegex(self.call("finish", run, "--unseen", "a test").lower(), "работали без ограды, скажи об этом в отчёте: .*" + (reason.lower() or "только в linux"))
-            if LINUX and not (self.box / "claude/agents").exists():
+                self.assertRegex(self.call("finish", run, "--unseen", "a test").lower(), "работали без ограды, скажи об этом в отчёте: .*" + (reason.lower() or "её нет в windows"))
+            if not WINDOWS and not (self.box / "claude/agents").exists():
                 self.settle()
 
-    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    @unittest.skipUnless(HERE, "there is no fence for this system, or we are in one")
     def test_trying_the_fence_touches_no_file_of_the_project(self):
         """The folder for the reviewer may be a link of the project itself, and then it leads to somebody's files."""
         away = self.box / "away"
@@ -2603,7 +2881,7 @@ class Fence(Case):
         self.assertIn("агент типа recheck-judge", self.prepared()[0])
         self.assertEqual([(p.name, p.is_file() and p.read_text()) for p in away.iterdir()], [("inside", "real")])
 
-    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    @unittest.skipUnless(HERE, "there is no fence for this system, or we are in one")
     def test_a_file_of_the_project_does_not_pass_for_a_fence_that_works(self):
         self.project(**{".reviewer/inside": "mine"})
         self.put("new.py")
@@ -2614,28 +2892,73 @@ class Fence(Case):
         self.assertEqual((run / "copies/opus/.reviewer/inside").read_text(), "mine")
 
     def test_the_reasons_are_closed_in_the_project_as_well(self):
-        """At any depth, and also what git ignores or does not know. Of the list in the profile only names: a mask may mean thousands of files, and the sandbox would not start."""
+        """At any depth, and also what git ignores or does not know. The profile is read as for the copy: masks count, the case of letters does not, and one that is named twice breaks nothing (before Python 3.11 it did)."""
         known = {"docs/records/core.md": "docs/records", "docs/plan.md": "docs/plan.md", "a/docs/adr/1.md": "a/docs/adr", "a/CLAUDE.md": "a/CLAUDE.md", "NOTES.md": "NOTES.md", "sub/inner/deep/x.txt": "sub/inner", "1/2/3/4/5/PLAN-A.md": "1/2/3/4/5/PLAN-A.md", "1/2/3/4/docs/records/c.md": "1/2/3/4/docs/records"}
-        ignored = {"PLAN.md": "PLAN.md", "CLAUDE.md": "CLAUDE.md", "b/CLAUDE.md": "b/CLAUDE.md", "b/docs/records/1.md": "b/docs/records", "b/1/2/3/4/own.txt": "b/1/2/3/4/own.txt"}
+        known |= {"dumps/a/1.SQL": "dumps/a/1.SQL", "private/a/1.txt": "private/a", "private/2.txt": "private/2.txt", "samples/1.txt": "samples"}
+        ignored = {"PLAN.md": "PLAN.md", "CLAUDE.md": "CLAUDE.md", "b/CLAUDE.md": "b/CLAUDE.md", "b/docs/records/1.md": "b/docs/records", "b/1/2/3/4/own.txt": "b/1/2/3/4/own.txt", "data/x.sql": "data/x.sql", "data/2026/12/14/x.sql": "data/2026/12/14/x.sql"}
         for git in (True, False):
             with self.subTest(git=git):
                 self.root = self.box / f"work/{git}"
                 self.root.mkdir()
-                (self.project if git else self.bare)(more="- Закрыть от проверяющего: NOTES.md, inner, b/1/2/3/4/own.txt, *.sql\n", **{**{name: "WHY" for name in known}, ".gitignore": "PLAN.md\n/CLAUDE.md\nb/\ndata\n"})
-                for name in (*ignored, "data/x.txt", "data/x.sql", "node_modules/p/CLAUDE.md", "new.py"):
+                (self.project if git else self.bare)(more="- Закрыть от проверяющего: Notes.md, inner, b/1/2/3/4/own.txt, *.sql, *.SQL, private/*, samples/**\n", **{**{name: "WHY" for name in known}, ".gitignore": "PLAN.md\n/CLAUDE.md\nb/\ndata\n"})
+                for name in (*ignored, "data/x.txt", "node_modules/p/CLAUDE.md", "docs/a page about a plan-b.md", "new.py"):
                     self.put(name, "x")
                 run = self.start(*([] if git else ["--files", "new.py", *known]))
                 self.call("prepare", run, "opus")
-                closed = {Path(p).relative_to(self.root).as_posix() for p in json.loads((run / "copies/opus.json").read_text(encoding="utf-8"))}
-                self.assertEqual(closed, {"AGENTS.md", *known.values(), *ignored.values()} | ({".git"} if git else set()))
+                closed = {Path(p).relative_to(self.root).as_posix().lower() for p in json.loads((run / "copies/opus.json").read_text(encoding="utf-8"))}
+                self.assertEqual(closed, {name.lower() for name in ("AGENTS.md", *known.values(), *ignored.values(), *[".git"] * git)})
+
+    def test_a_mask_may_mean_thousands_of_files(self):
+        """Every closed place is a rule of the sandbox, and with 800 of them it does not start. So the folders where most of them lie are closed as a whole."""
+        for files, whole in (({"dumps": 900, "src/a": 1, ".": 1}, {"dumps"}), ({"dumps/a": 150, "dumps/b": 90, "src": 3}, {"dumps/a"}), ({".": 300, "src": 1}, {"."}), ({"a": 100, "b": 100}, set()), ({f"p{n // 60}/m{n}": 2 for n in range(480)}, None)):
+            with self.subTest(files=list(files.items())[:3]):
+                root = Path(tempfile.mkdtemp(dir=self.box))
+                for folder, count in files.items():
+                    (root / folder).mkdir(parents=True, exist_ok=True)
+                    for n in range(count):
+                        (root / folder / f"{n}.sql").touch()
+                names = [path.relative_to(root).as_posix() for path in root.rglob("*.sql")]
+                module = script()
+                module.MANY = 200                                 # on a Mac there are fewer
+                closed = {Path(place).relative_to(root).as_posix() for place in module.reasons(root, {"hide": ["*.sql"], "git": False}, names)}
+                self.assertLessEqual(len(closed), 200)
+                self.assertEqual([name for name in names if not closed & {name, *(parent.as_posix() for parent in Path(name).parents)}], [])
+                if whole is not None:                             # and no more than has to be
+                    self.assertEqual({place for place in closed if not place.endswith(".sql")}, whole)
+
+    def test_dumps_in_a_folder_for_every_day_do_not_close_the_whole_project(self):
+        root, module = Path(tempfile.mkdtemp(dir=self.box)), script()
+        for name in ("AGENTS.md", "CLAUDE.md", "local.cfg", *(f"data/2026/{n % 12}/{n}/dump.sql" for n in range(224))):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).touch()
+        for module.MANY, closed in ((200, lambda name: re.fullmatch(r"data/2026/\d+(/\d+)?", name)), (50, lambda name: re.fullmatch(r"data/2026/\d+(/\d+)?", name)), (5, lambda name: name.startswith("data"))):
+            places = [Path(place).relative_to(root).as_posix() for place in module.reasons(root, {"hide": ["*.sql"], "git": False}, [])]
+            self.assertLessEqual(len(places), module.MANY)
+            self.assertEqual([place for place in places if not closed(place)], ["AGENTS.md", "CLAUDE.md"])
+
+    def test_in_a_huge_project_the_deepest_folders_are_given_up_and_it_says_so(self):
+        root, module = Path(tempfile.mkdtemp(dir=self.box)), script()
+        (root / "a/b/c/d").mkdir(parents=True)
+        for name in ("a/b/c/1.sql", "a/b/c/d/2.sql"):
+            (root / name).touch()
+        for module.SEARCHED, found in ((1, ["a/b/c/1.sql", "a/b/c/d/2.sql"]), (0, ["a/b/c/1.sql"])):
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                places = module.reasons(root, {"hide": ["*.sql"], "git": False}, [])
+            self.assertEqual([Path(place).relative_to(root).as_posix() for place in places], found)
+            self.assertEqual("--hide ПАПКА" in said.getvalue(), len(found) == 1)
 
     @unittest.skipIf(WINDOWS, "there a real link needs rights that not everybody has")
     def test_the_reasons_may_lie_behind_a_link(self):
         away = self.box / "away"
         (away / "records").mkdir(parents=True)
+        (away / "decisions").mkdir()
         (away / "secret").mkdir()
-        self.project()
-        (self.root / "docs").symlink_to(away)
+        for name in ("decisions.md", "guide.md"):
+            (away / name).write_text("x")
+        self.project(**{"a/b/c/d/e/x.py": "x = 1\n"})
+        for name in ("docs", "a/b/c/d/e/docs"):
+            (self.root / name).symlink_to(away)
+        (self.root / "round").symlink_to(self.root)
         (self.root / "cache").mkdir()
         (self.root / "cache/CLAUDE.md").symlink_to(away / "secret/x")          # nobody can look where it leads
         (away / "secret").chmod(0)
@@ -2643,9 +2966,10 @@ class Fence(Case):
         self.put("new.py")
         run = self.start()
         self.call("prepare", run, "opus")
-        self.assertIn(str(self.root / "docs/records"), json.loads((run / "copies/opus.json").read_text(encoding="utf-8")))
+        closed = {Path(place).relative_to(self.root).as_posix() for place in json.loads((run / "copies/opus.json").read_text(encoding="utf-8"))}
+        self.assertEqual({place for place in closed if "docs" in place and place[:5] != "round"}, {f"{docs}/{name}" for docs in ("docs", "a/b/c/d/e/docs") for name in ("records", "decisions", "decisions.md")})
 
-    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    @unittest.skipUnless(HERE, "there is no fence for this system, or we are in one")
     def test_another_helper_of_that_name_is_no_fence(self):
         """An old version, or somebody's own one: nothing would hold its commands."""
         self.project()
@@ -2655,7 +2979,23 @@ class Fence(Case):
         (self.box / "claude/agents/recheck-judge.md").write_text("---\nname: recheck-judge\ntools: Bash\n---\n")
         self.assertRegex(self.prepared()[0], "general-purpose, без ограды: .*нет помощника recheck-judge от этого навыка, а другой с таким именем есть: сначала убери его.* ln -s ")
 
-    @unittest.skipUnless(HERE, "there is no fence for this system yet, or we are in one")
+    @unittest.skipUnless(HERE, "there is no fence for this system, or we are in one")
+    def test_the_advice_puts_the_helper_in_place(self):
+        self.project()
+        self.put("new.py")
+        self.settle()
+        (self.box / "claude").rename(self.box / "my claude")
+        self.env["CLAUDE_CONFIG_DIR"] = str(self.box / "my claude")
+        place = self.box / "my claude/agents/recheck-judge.md"
+        for before in ("nothing", "a link to nowhere"):           # the skill was moved
+            with self.subTest(before):
+                place.unlink()
+                place.symlink_to(self.box / "gone") if before != "nothing" else place.parent.rmdir()
+                advice = re.search("Ставит его пользователь: (.*)", self.prepared()[0])[1]
+                subprocess.run(["sh", "-c", advice], cwd=self.box, check=True, capture_output=True)          # a path that is cut in two leads to the current folder
+                self.assertIn("агент типа recheck-judge", self.prepared()[0])
+
+    @unittest.skipUnless(HERE, "there is no fence for this system, or we are in one")
     def test_a_helper_whose_hook_refuses_everything_is_not_taken(self):
         """All its commands would be refused, also those written as the task says: the skill lies in another place, or the hook does not understand the path."""
         self.project()
@@ -2667,7 +3007,7 @@ class Fence(Case):
         self.env["RECHECK_STATE"] = str(self.box / "o'neil")
         self.assertRegex(self.prepared()[0], "general-purpose, без ограды: крючок помощника .*o'neil/")
 
-    @unittest.skipUnless(LINUX, "there is no fence for this system yet")
+    @unittest.skipIf(WINDOWS, "there is no fence for this system")
     def test_only_a_command_that_goes_through_the_fence_is_let_through(self):
         """The hook as it stands in the file of the helper. Whatever the shell does outside of the marks would happen without the sandbox."""
         home, me = self.box / "home", SCRIPT.with_name("box.py")

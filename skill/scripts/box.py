@@ -4,8 +4,9 @@
   box.py COPY <<'END' ... END     run the script from stdin. It writes into the copy and into a temporary folder of its own, the rest of the disk it can only read
   box.py --guard                  the hook of the agent recheck-judge: a command that does not go this way is refused, and Read opens only what the helper is given
 
-Only for Linux: on a Mac nobody has tried it, and on Windows bash does not start in that sandbox. Whether it holds, recheck.py finds out before every helper (fence).
+For Linux and Mac: on Windows bash does not start in that sandbox. Whether it holds, recheck.py finds out before every helper (fence).
 """
+import contextlib
 import ctypes
 import fnmatch
 import hashlib
@@ -14,14 +15,16 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
-SELF = Path(__file__).resolve()
+SELF, MAC = Path(__file__).resolve(), sys.platform == "darwin"
 # A command can ask another program to do for it what it may not do itself. Such programs listen here: systemd and the desktop, Docker and its relatives, and in /tmp the browser, tmux and others.
-DOORS = ("/tmp", "/run/user", "/run/dbus", "/run/docker.sock", "/run/containerd", "/run/podman", "/run/libvirt")
+# On a Mac a closed folder does not close a socket in it: there Codex lets nobody through but to those that are named, when the network goes through its proxy. The rest, launchd or AppleScript, its sandbox closes by itself.
+DOORS = ("/private/tmp", "/private/var/tmp") if MAC else ("/tmp", "/run/user", "/run/dbus", "/run/docker.sock", "/run/containerd", "/run/podman", "/run/libvirt")
 OWN = (".git", ".codex", ".agents", ".aws")                       # in the root of the folder where it works Codex closes these for writing, and also when they do not exist yet
 KITCHEN = ("shadow.git", "log.md", "run.json", "codex-*")         # in the folder of a run: what the author has found and done, and every state of the project together with its records
 NOWHERE = {"DOCKER_HOST": "unix:///dev/null"}                     # Docker listens in the home folder as well, everywhere in another place
@@ -36,12 +39,19 @@ def form(copy):
 
 def near(copy):
     """The temporary folder of this copy. Its path is short: a socket does not fit into a long one, and a browser does not start without it."""
-    return Path("/tmp", "rc-" + hashlib.sha1(str(copy.resolve()).encode("utf-8", "surrogateescape")).hexdigest()[:12])
+    return Path(os.path.realpath("/tmp"), "rc-" + hashlib.sha1(str(copy.resolve()).encode("utf-8", "surrogateescape")).hexdigest()[:12])
 
 
 def program(name):
     """Only from full paths: a relative one means the folder where we stand, and somebody's code lies there."""
     return shutil.which(name, path=os.pathsep.join(p for p in os.get_exec_path() if os.path.isabs(p)))
+
+
+def aside(name):
+    """On a Mac mktemp, xcrun and clang do not ask TMPDIR: they take a folder that all programs of the user share. With this variable they get one of their own in it."""
+    own = {"DIRHELPER_USER_DIR_SUFFIX": name}
+    folders = [os.path.realpath(subprocess.run([program("getconf"), f"DARWIN_USER_{kind}_DIR"], env={**os.environ, **own}, capture_output=True, text=True).stdout.strip()) for kind in ("TEMP", "CACHE")]
+    return (own, folders) if all(os.path.basename(f) == name for f in folders) else ({}, [])       # never the shared one: it is opened for writing and deleted afterwards
 
 
 def alone():
@@ -68,23 +78,40 @@ def run(copy, script):
             print(f"[ограда: {one.name} — ссылка за пределы копии, с ней песочница не запускается. Из копии она убрана]", file=sys.stderr)
     reasons = json.loads(named.read_text(encoding="utf-8", errors="surrogateescape"))
     shut = {os.path.realpath(path) for path in (*DOORS, *reasons, *(path for mask in KITCHEN for path in copy.parents[1].glob(mask))) if os.path.exists(path)}          # a link cannot be closed itself, the sandbox would not start
-    rights = {":minimal": "read", "/": "read", **{path: "none" for path in shut if not shut & {*map(str, Path(path).parents)}},          # nor with something that lies in a folder that is closed already
+    rights = {":minimal": "read", "/": "read", **{path: "deny" for path in shut if not shut & {*map(str, Path(path).parents)}},          # nor with something that lies in a folder that is closed already
               **{path: "write" for path in (copy, *(copy / name for name in OWN), tmp.resolve())}}
-    profile = "permissions.box={filesystem={" + ",".join(f'{json.dumps(str(path), ensure_ascii=False)}="{right}"' for path, right in rights.items()) + "},network={enabled=true}}"
     env = {**os.environ, **NOWHERE, "TMPDIR": str(tmp), **{name: str(tmp / folder) for name, folder in CACHES.items()}}
     env.pop("DISPLAY", None)
-    alone()
+    table = lambda rows: "{" + ",".join(f'{json.dumps(str(key), ensure_ascii=False)}="{value}"' for key, value in rows.items()) + "}"
+    network, features = "enabled=true", []
+    if MAC:
+        own, folders = aside(tmp.name)
+        env.update(own)
+        rights.update(dict.fromkeys(folders, "write"))
+        network += ',domains={"*"="allow"},allow_local_binding=true,unix_sockets=' + table(dict.fromkeys((copy, tmp, *folders), "allow"))
+        features = ["-c", "features.network_proxy=true"]
+    else:
+        alone()
+    profile = f"permissions.box={{filesystem={table(rights)},network={{{network}}}}}"
     megabytes = max(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") >> 22, 2048)          # a quarter of what the computer has
     limit = [program("systemd-run"), "--user", "--scope", "-q", "-p", f"MemoryMax={megabytes}M", "-p", "MemorySwapMax=0"]
     if not limit[0] or subprocess.run([*limit, "true"], capture_output=True).returncode:
         limit = []
         print("[ограда: предела памяти здесь нет, тяжёлое не запускай]", file=sys.stderr)
     os.nice(15)
-    code = subprocess.run([*limit, codex, "sandbox", "-c", profile, "-P", "box", "-C", str(copy), "--", "bash", "-c", script], stdin=subprocess.DEVNULL, env=env).returncode
+    for one in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT) * MAC:
+        signal.signal(one, lambda *_: sys.exit(1))
+    process = subprocess.Popen([*limit, codex, "sandbox", *features, "-c", profile, "-P", "box", "-C", str(copy), "--", "bash", "-c", script], stdin=subprocess.DEVNULL, env=env, start_new_session=MAC)
+    try:
+        code = process.wait()
+    finally:
+        if MAC:                                                   # on Linux the sandbox itself ends all that was started in it
+            with contextlib.suppress(OSError):
+                os.killpg(process.pid, signal.SIGKILL)
     code = code if code >= 0 else 128 - code                      # ended by a signal: as a shell tells it
     if code:
         print(f"[ограда: код {code}. " + (f"Похоже, не хватило памяти, здесь её {megabytes} МБ" if limit and code in (137, 143) else
-                                          "«Read-only file system» и «Permission denied» вне копии — это ограда, а не ошибка проекта") + "]", file=sys.stderr)
+                                          "«Operation not permitted», «Read-only file system» и «Permission denied» вне копии — это ограда, а не ошибка проекта") + "]", file=sys.stderr)
     return code
 
 
@@ -102,7 +129,7 @@ def given(path):
     for run in path.parents:
         if run.parent.name == "runs" and (run / "run.json").is_file():
             return not any(fnmatch.fnmatchcase(path.relative_to(run).parts[0], mask) for mask in KITCHEN)
-    return bool({SELF.parents[1], Path("/tmp")} & {*path.parents}) or "tool-results" in path.parts
+    return bool({SELF.parents[1], Path("/tmp").resolve()} & {*path.parents}) or "tool-results" in path.parts
 
 
 def guard():

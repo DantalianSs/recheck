@@ -3,14 +3,14 @@
 
   recheck.py start [--loop | --eco] [--base REF] [--paths P...] [--files F...] [--open F...] [--hide GLOB...]     --open: a record of decisions or a plan that is checked itself; --eco: without Codex, everything by helpers on Sonnet
   recheck.py review RUN [--hide GLOB...] [--seen]     copy the project, run Codex on it, print the findings
-  recheck.py prepare RUN NAME [--hide GLOB...] [--seen] [--urgent WHAT] [--bare WHY]     only the copy and the task text, for a reviewer or a judge that is not Codex; after the last look only for a leak or lost data; --bare: the helper will work without a fence
-  recheck.py reviewed RUN NAME --findings N           that reviewer has finished: count it as a review of this round
+  recheck.py prepare RUN NAME [--hide GLOB...] [--seen] [--urgent WHAT] [--bare WHY]     only the copy and the task text, for a reviewer or a judge that is not Codex; after the last look only for a leak, lost data, or a fix that was taken back because it had broken a scenario; --bare: the helper will work without a fence
+  recheck.py reviewed RUN NAME --findings N           that reviewer has finished: count it as a review of this round. What the judge of the fixes says about the scenarios is read from his copy
   recheck.py snap RUN [FILE...]    remember the code before a fix; without git name the files that are about to change
   recheck.py undo RUN FILE...      put these files back as they were at the last snap; what lay there before stays in RUN/undone
   recheck.py try RUN COMMAND...    run a new test in the sandbox of Codex: it writes only into the project and into temporary folders
-  recheck.py reject RUN --place P --what W --why Y    remember a dropped finding for three rounds
+  recheck.py reject RUN --place P --what W --why Y    remember a dropped finding for three rounds; --place "сценарий N": the judge calls it broken, and there is a reason to leave it
   recheck.py cause RUN --place P --what W             remember a proven cause, to notice the same mistake next time
-  recheck.py diff RUN              all fixes since the start
+  recheck.py diff RUN [--steps]    all fixes since the start; --steps: apart, what each reviewer has seen first
   recheck.py close RUN --scenarios PASSED/TOTAL [--fixed FILE::FUNCTION ...]   end of a round: what next
   recheck.py status RUN            where the run stands (read it again after the conversation was compacted)
   recheck.py limits [--wait]       what is left of the Codex limits; --wait sleeps until the five-hour window resets
@@ -32,12 +32,15 @@ import fnmatch
 import functools
 import glob
 import hashlib
+import itertools
 import json
 import os
 import queue
 import re
+import shlex
 import shutil
 import signal
+import socket
 import stat
 import string
 import subprocess
@@ -80,21 +83,29 @@ MINUTES = 90             # a review that takes longer is broken
 BUILDER = "builder"      # who reads a text as somebody who acts by it; the name decides which task is given
 WHOLE = ("opus", "claude")        # helpers that look at the whole change, beside Codex or in its place
 JUDGES = {"judge": "triage", "plan": "plan", "fixes": "fixes"}        # who gets a task of its own: prompts/judge-*.md
+ANSWERS = ".reviewer/scenarios.txt"        # in his copy the judge of the fixes leaves a line about every scenario
 HELPER = "recheck-judge"          # the type of helper whose commands go only through box.py: agents/recheck-judge.md
+MANY = 50 if MAC else 200          # so many places of the project are closed for him one by one. With each of them every command takes longer, on a Mac much longer, and with 800 the sandbox does not start
 BARE = ("Песочницы здесь нет: домашняя папка, службы, базы и сеть настоящие. Прежде чем запускать тест или команду, прочитай, что они удаляют и меняют. "
         "То, что испортит настоящее, запускай только с подставными папками и всё равно назови: у разработчика они настоящие.")
 FENCED = ("Команды идут только через песочницу. Каждую пиши так, между метками любой текст, в котором нет строки END:\n\n{}\n\nПисать можно в копию и во временную папку из `$TMPDIR`, остальной диск только читается. "
-          "Закрыты общая `/tmp`, systemd, D-Bus, Docker и экран, поэтому `DISPLAY` не задавай. Отказ вне копии — это ограда, а не ошибка проекта. Но у разработчика ограды нет: что там удаляется или меняется, назови. "
-          "Назови и то, что из-за неё не запустилось.\n\nСеть открыта, и базы, серверы и другие программы, которые отвечают по ней или через свой сокет, настоящие. То, что в них удаляет или меняет, запускай только с подставными и всё равно назови.\n\n"
+          + ("Закрыты общая `/tmp`, чужие сокеты вместе с Docker, launchd, буфер обмена и управление другими программами. В интернет пускает только прокси из окружения, прямое соединение не откроется. " if MAC else
+             "Закрыты общая `/tmp`, systemd, D-Bus, Docker и экран, поэтому `DISPLAY` не задавай. ") +
+          "Отказ вне копии — это ограда, а не ошибка проекта. Но у разработчика ограды нет: что там удаляется или меняется, назови. "
+          f"Назови и то, что из-за неё не запустилось.\n\nСеть открыта, и базы, серверы и другие программы, которые отвечают по ней{' или через свой сокет' * (not MAC)}, настоящие. То, что в них удаляет или меняет, запускай только с подставными и всё равно назови.\n\n"
           "Записи решений проекта, его `AGENTS.md`, `CLAUDE.md` и история вне копии тоже закрыты: проверяй без них.\n\n"
-          "Программы, оставленные в фоне, кончаются вместе со своей командой. Браузеру нужен `--no-sandbox`.")
+          "Программы, оставленные в фоне, кончаются вместе со своей командой. " + ("Браузер за оградой не запускается." if MAC else "Браузеру нужен `--no-sandbox`."))
 LAST = "ПОСЛЕДНИЙ ВЗГЛЯД"       # the rounds are over, but nobody has seen the last fixes yet
 SHOW = "Покажи их второму судье (stages/4-finish.md, «Последний взгляд»). То, что он найдёт, не чини, а назови в отчёте"
 OVER = ("ГОТОВО", "СТОП", LAST)
+BROKEN, UNKNOWN, PASSES = KINDS = ("нарушен", "не проверял", "проходит")         # what he may say about it, the worst first
+LEAVE = "reject RUN --place \"сценарий НОМЕР\" --what ЧТО --why ПОЧЕМУ"
+BACK = f"Повтори этот случай запуском и реши, снять исправление или оставить (stages/4-finish.md, «Последний взгляд», пункт 4). Оставляешь — запиши почему: {LEAVE}"
 FORMS = {"loop": "Цикл", "eco": "Экономно", "once": "Один раз"}
 COMPACTED = b'"subtype":"compact_boundary"'       # the mark that Claude Code leaves in the file of a conversation
 COPY_LIMIT_MB = 2000     # more dependencies than this are not copied
 BIG = 1_000_000          # bytes: a file outside git that is larger is a dump, not code
+SEARCHED = 10_000        # so many folders below the fourth level are searched for closed files, a few seconds: more is a whole disk behind a link
 
 # What Codex opens to the reviewer by itself. A program from any other place is opened alone or with its own folder: see "tools".
 SYSTEM = ([os.environ[name] for name in ("SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData") if name in os.environ] if WINDOWS
@@ -108,6 +119,8 @@ MAC_TOOLS = ["/Library/Developer", "/Library/Frameworks", "/Library/Java", "/Lib
 MAC_CLOSED = ["/private/tmp", "/private/var/tmp"]      # open by default, and full of files of other programs. The reviewer has a folder of its own for that
 SETTINGS = ["etc/npmrc", "pip.conf", "pip.ini", ".condarc", "condarc", "condarc.d"]        # npm, pip and conda keep them in the folder of the program itself, and there may be a token of a private registry in them
 INSTALLED = ("", "envs/*/", "versions/*/", "versions/*/envs/*/")       # so conda and pyenv keep further ones in theirs
+COMMON = ([os.path.join(os.environ[name], "*") for name in ("ProgramData", "ProgramFiles", "ProgramFiles(x86)") if name in os.environ] if WINDOWS
+          else ["/", "/usr", "/usr/local", "/etc", "/etc/xdg/pip", "/etc/conda"])          # and here they lie for all users of the computer. Codex opens most of it by itself
 
 # Never reaches the reviewer, whether git tracks it or not: keys, passwords and anything that is already signed in somewhere.
 SECRET = re.compile(r"""
@@ -473,7 +486,7 @@ class Shadow:
         return {n: rule for n, rule in zip(rules[::3], rules[2::3]) if rule not in ("unspecified", "unset")}
 
     def exact(self, tree):
-        """The same state as it lies on the disk, for "undo": git keeps a text with other line ends, and a filter may take a password or the results of a notebook out of it. What differs goes into one file, because thousands of small ones take a minute on Windows.
+        """The same state as it lies on the disk, for "undo": git keeps a text with other line ends, and a filter may take a password or the results of a notebook out of it. What differs goes into one file for each state, because thousands of small ones take a minute on Windows.
         Only the large files of Git LFS and the like are left to it: they lie in a storage of their own."""
         rows, rights = self.rows(tree), []
         names = [n for n in rows if rows[n][0].startswith("100") and n not in self.still]
@@ -490,8 +503,9 @@ class Shadow:
                         kept.writestr(key, text)
                     right = mode if WINDOWS else "100755" if os.access(self.root / name, os.X_OK) else "100644"
                     rights += [f"{right} {blob}\t{name}"] * (right != mode)
-        os.replace(self.git / "exact.new", self.git / "exact.zip")
-        return self.edit(tree, rights)
+        laid = self.edit(tree, rights)
+        os.replace(self.git / "exact.new", self.git / f"exact-{laid}.zip")
+        return laid
 
     def unlike(self, shown, tree):
         """Of the shown files those that are shown otherwise than they lie on the disk: a filter takes a password out of them, git was told not to notice local changes, or it is a link to what is not shown."""
@@ -508,9 +522,10 @@ class Shadow:
 
     def lay(self, name, tree):
         """Returns this file as it lay on the disk in the state that "exact" has kept."""
+        kept = self.git / f"exact-{tree}.zip"
         (mode, _, blob), key, path = self.rows(tree)[name], name.encode("utf-8", "surrogateescape").hex(), Path(deep(self.root / name))
-        if mode.startswith("100") and self.run.data["exact"]:
-            with zipfile.ZipFile(self.git / "exact.zip") as kept:
+        if mode.startswith("100") and tree == self.run.data["exact"]:
+            with zipfile.ZipFile(kept if kept.exists() else self.git / "exact.zip") as kept:          # a former version kept the last state only
                 if key + ".large" not in kept.namelist():
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(kept.read(key) if key in kept.namelist() else self.text(blob).encode("utf-8", "surrogateescape"))
@@ -678,14 +693,19 @@ def hidden(name, extra=(), named=()):
 
 
 def covers(pattern, name, exact=False):
-    """"samples" and "samples/*" mean everything below, at any depth; each "**/" may also mean no folder at all.
-    "*.sql" closes DUMP.SQL as well, but our own PLAN*.md is not a page about a plan: with "exact" the case of letters counts."""
+    """"*.sql" closes DUMP.SQL as well, but our own PLAN*.md is not a page about a plan: with "exact" the case of letters counts."""
+    same = str if exact else str.lower
+    return bool(rule(same(pattern)).match(same(f"/{name}")))
+
+
+@functools.lru_cache(maxsize=None)
+def rule(pattern):
+    """"samples" and "samples/*" mean everything below, at any depth; each "**/" may also mean no folder at all."""
     first, *rest = re.split(r"(?<![^/])\*\*/", pattern)
     ways = [first]
     for part in rest:
         ways = [way + gap + part for way in ways for gap in ("", "*/")]
-    same = str if exact else str.lower
-    return any(fnmatch.fnmatchcase(same(f"/{name}"), same(f"*/{way}{end}")) for way in ways for end in ("", "/*"))
+    return re.compile("|".join(fnmatch.translate(f"*/{way}{end}") for way in ways for end in ("", "/*")))
 
 
 def plain(pattern):
@@ -697,7 +717,7 @@ def plain(pattern):
 
 def empty():
     """What a run begins with. One that a former version has begun may lack some of it, and an update must not break it: it acts at once in all sessions."""
-    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "bare": [], "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": "", "open": [], "others": [], "text": False, "talk": {}}
+    return {"paths": [], "reviews": [], "rounds": [], "attempts": 0, "tried": {"fixed": [], "tree": ""}, "prepared": {}, "bare": [], "coded": [], "shown": "", "asked": "", "keyed": [], "named": [], "studied": [], "exact": "", "open": [], "others": [], "text": False, "talk": {}, "left": {}}
 
 
 @contextlib.contextmanager
@@ -897,10 +917,12 @@ def clear(place):
     if unlinked(place.parent):                                    # what lies there is not ours
         return
     remove(place)
-    place.with_name(f"{place.name}.json").unlink(missing_ok=True)          # the next one is a new file: it must not be written into one of somebody's
+    beside = place.with_name(f"{place.name}.json")
+    remove(beside) if beside.is_dir() else beside.unlink(missing_ok=True)          # the next one is a new file: it must not be written into one of somebody's
     near = box.near(place)
-    if near.is_dir() and not near.is_symlink():                   # its name can be guessed, and somebody may have put a link there
-        remove(near)
+    for one in (near, *(map(Path, box.aside(near.name)[1]) if MAC else ())):
+        if one.is_dir() and not one.is_symlink():                 # its name can be guessed, and somebody may have put a link there
+            remove(one)
 
 
 # ---------------------------------------------------------------- the copy and the task for a reviewer
@@ -924,7 +946,7 @@ def prepare(run, name, seen=False, urgent="", bare=""):
         fail("В имени копии могут быть только буквы, цифры, «-» и «_».")
     looks = [r["tree"] for r in run.data["reviews"] if r["round"] == run.round] if over(run) else []
     if looks and not urgent:
-        fail("Последний взгляд уже был: код после него не меняют, а находки идут в отчёт. Сразу чинят только утечку и потерю данных, и это исправление показывают ещё раз: --urgent ЧТО")
+        fail("Последний взгляд уже был: код после него не меняют, а находки идут в отчёт. Сразу чинят только утечку и потерю данных, ещё можно снять исправление, которое сломало сценарий, и это показывают ещё раз: --urgent ЧТО")
     if len(looks) > ATTEMPTS:
         fail(f"После последнего взгляда чинили уже {ATTEMPTS} раза. Верни код, каким его смотрели, и назови поломку в отчёте.")
     for wanted in ("request.md", "scenarios.md"):
@@ -945,10 +967,16 @@ def prepare(run, name, seen=False, urgent="", bare=""):
         before = last[0] if last else data["before"]              # from the second round on only the fixes are looked at
         if not last and data["paths"]:                            # what somebody else has changed since the start is not ours either
             before = run.shadow.mix(before, now, [n for n in run.shadow.names(before, now) if not within(n, data["paths"])])
-        states = dict(zip(("before", "after"), run.shadow.open(before, now)))
+        judge = JUDGES.get(name.rstrip(string.digits))            # plan2 is a plan as well
+        trees = {**({"first": data["first"]} if judge == "fixes" else {}), "before": before, "after": now}          # a scenario that fails now may have failed before all the fixes as well
+        states = dict(zip(trees, run.shadow.open(*trees.values())))
+        if states.get("first") == states["before"]:
+            del states["first"]
         if states["before"] == states["after"]:
             fail("Нет ни одного изменения, которое проверяющему можно видеть: смотреть нечего." + (" Закрой круг: close." if last and not over(run) else ""))
         data["prepared"][name] = now
+        if over(run):                                             # what the last look sees is what "undo" goes back to, when a fix after it makes nothing better
+            data.update(snap=now, exact=run.shadow.exact(now))
         place = run.path / "copies" / name
         clear(place)
         place.mkdir(parents=True)
@@ -966,23 +994,24 @@ def prepare(run, name, seen=False, urgent="", bare=""):
         run.shadow.export(states["after"], place)
         root, shown = Path(data["root"]), set(run.shadow.files(states["after"]))
         closed = str(len(run.shadow.files(now)) - len(shown))
-        shown |= {n for n in {*run.shadow.files(states["before"])} - shown if not os.path.lexists(root / n)}          # not one that was only taken out of git: it is private from now on
+        shown |= {n for tree in states.values() for n in {*run.shadow.files(tree)} - shown if not os.path.lexists(root / n)}          # not one that was only taken out of git: it is private from now on
     folders = needed if megabytes <= COPY_LIMIT_MB else []
     shown -= run.shadow.unlike(shown, now) if folders else set()
-    keyed = run.shadow.keyed(before, now) | {*bring(root, place, folders, data["hide"], run.shadow.keys, twins(root, data["hide"], shown, *run.shadow.dark(shown, before, now)) if folders else None)}
+    keyed = run.shadow.keyed(*trees.values()) | {*bring(root, place, folders, data["hide"], run.shadow.keys, twins(root, data["hide"], shown, *run.shadow.dark(shown, *trees.values())) if folders else None)}
     out("git", "read-tree", "HEAD", cwd=place, env=env)
     out("git", "update-index", "-q", "--refresh", cwd=place, env=env, nothing=1)
     out("git", "update-index", "--assume-unchanged", "-z", "--stdin", cwd=place, env=env, data=out("git", "ls-files", "-m", "-z", cwd=place, env=env))        # what a filter has unpacked is no change
     if keyed:
         closed += f", скрыты ключи внутри: {listed(sorted(keyed), run.path / 'keys.txt')}"
     unlinked(place / ".reviewer")                                 # one of the project itself would lead all that is written there to somebody's files
+    own = place / ANSWERS                                         # and this one would pass for the answer of the judge
+    remove(own) if own.is_dir() else own.unlink(missing_ok=True)
     for folder in ("tmp", "home"):
         (place / ".reviewer" / folder).mkdir(parents=True, exist_ok=True)
-    judge = JUDGES.get(name.rstrip(string.digits))                # plan2 is a plan as well
     text = (SKILL / f"prompts/{f'judge-{judge}' if judge else 'text' if data['text'] or name == BUILDER else 'review'}.md").read_text(encoding="utf-8")
     why = ""
     if name != "codex":                                           # a helper of Claude: a fence of our own holds it, and where there is none, only words
-        write(place.with_name(f"{name}.json"), reasons(root, data, run.shadow.files(now)))
+        write(place.with_name(f"{name}.json"), reasons(root, data, [*run.shadow.files(now), *run.shadow.others]))
         why = bare or fence(place)
         text = re.sub(r"[.,] [Сс]ети нет\.", ".", text).replace(" " + BARE, "") + f"\n## Где ты работаешь\n\n{BARE if why else FENCED.format(box.form(place))}\n"
     if why:
@@ -1002,24 +1031,39 @@ def prepare(run, name, seen=False, urgent="", bare=""):
 
 
 def reasons(root, data, names):
-    """Where the project itself keeps what a reviewer must not know. The copy has nothing of it, but a helper of Claude can read the project as well.
-    A mask of the profile counts only in the copy: here every file would need a rule of its own, and with thousands of them the sandbox does not start."""
-    masks = [*GUIDES, *REASONS, *(mask for mask in data["hide"] if not re.search(r"[*?[]", mask))]
-    rule = re.compile("|".join(fnmatch.translate(f"*/{mask}") for mask in masks))
-    ways = {name.rsplit("/", up)[0] for name in names for up in range(name.count("/") + 1)} | {*masks}        # the names themselves too: "docs" may be a link, and nobody goes into it
-    ways |= {name for name, _ in walk(deep(root), lambda name: name.rsplit("/", 1)[-1] not in (*HEAVY, ".git") and name.count("/") < 3)}          # what git ignores, or all when there is no git
+    """Where the project itself keeps what a reviewer must not know: records, plans, what the profile closes. The copy has nothing of it, but a helper of Claude can read the project as well."""
+    ways, deeper = {name.rsplit("/", up)[0] for name in names for up in range(name.count("/") + 1)} | {*GUIDES, *REASONS, *data["hide"]}, itertools.count()
+    into = lambda sure: lambda name: name.rsplit("/", 1)[-1] not in (*HEAVY, ".git") and (name.count("/") < sure or next(deeper) < SEARCHED)
+    ways |= {name for name, _ in walk(deep(root), into(3))}       # what git ignores, or all when there is no git
+    for link in [way for way in ways if os.path.islink(f"{root}/{way}") and os.path.isdir(root / way)]:          # git does not go into it, and "docs" may be one
+        ways |= {f"{link}/{name}" for name, _ in walk(deep(root / link), into(1))}
+    if next(deeper) > SEARCHED:
+        print("В проекте слишком много папок, и закрытое искалось не во всех: глубже четвёртого уровня помощник может его увидеть. Лежит там такое — закрой папку целиком: --hide ПАПКА")
+    ours, theirs = (re.compile("|".join(rule(mask).pattern for mask in masks) or "(?!)") for masks in ((*GUIDES, *REASONS), dict.fromkeys(map(str.lower, data["hide"]))))          # as in "covers", but all of them at once: there may be a hundred thousand names. Each once: before Python 3.11 two equal ones do not go together
+    shut = outer({way for way in ways if (ours.match(f"/{way}") or theirs.match(f"/{way}".lower())) and os.path.exists(root / way)})
+    while len(shut) > MANY:                                       # "*.sql" may mean thousands of files: then the folders where most of them lie are closed as a whole
+        folders, whole = collections.Counter(way.rpartition("/")[0] or "." for way in shut), set()
+        for folder, count in sorted(folders.items(), key=lambda row: (row[1], row[0].count("/")), reverse=True):
+            if len(shut) - sum(folders[one] - 1 for one in whole) > MANY and (folder != "." or len(folders) == 1):          # the whole project only when nothing else is left
+                whole.add(folder)
+        shut = outer({way for way in shut if (way.rpartition("/")[0] or ".") not in whole} | whole)
     history = [out("git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=root).strip()] if data["git"] else []
-    return history + sorted(str(root / way) for way in ways if rule.match(f"/{way}") and os.path.exists(root / way))
+    return history + sorted(str(root / way) for way in shut)
+
+
+def outer(ways):
+    """Without what lies in a folder that is named as well."""
+    return {way for way in ways if way == "." or not ways & {".", *(way[:n] for n, sign in enumerate(way) if sign == "/")}}
 
 
 def fence(place):
     """Why the commands of a helper cannot be locked into this copy, or nothing when they can. It is tried before every helper: a new Codex may behave in another way, and behind a fence that does not hold nobody is careful."""
     agents, helper = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "agents", SKILL / f"agents/{HELPER}.md"
-    if not sys.platform.startswith("linux"):
-        return "она пока есть только в Linux"
+    if WINDOWS:
+        return "её нет в Windows: bash в этой песочнице не запускается"
     there = (agents / helper.name).is_file()
     if not there or (agents / helper.name).read_bytes() != helper.read_bytes():
-        return f"в Claude Code нет помощника {HELPER} от этого навыка{', а другой с таким именем есть: сначала убери его' * there}. Ставит его пользователь: mkdir -p {agents} && ln -s {helper} {agents}/"
+        return f"в Claude Code нет помощника {HELPER} от этого навыка{', а другой с таким именем есть: сначала убери его' * there}. Ставит его пользователь: mkdir -p {shlex.quote(str(agents))} && ln -s{'f' * (agents / helper.name).is_symlink()} {shlex.quote(str(helper))} {shlex.quote(str(agents))}/"
     hook, call = re.search("command: '(.*)'", helper.read_text(encoding="utf-8"))[1], {"tool_name": "Bash", "tool_input": {"command": box.form(place)}}
     asked = subprocess.run(["sh", "-c", hook], input=json.dumps(call), capture_output=True, text=True)
     if asked.returncode or asked.stdout.strip():
@@ -1030,11 +1074,21 @@ def fence(place):
         os.close(handle)
         trials.append(Path(name))
     inside, outside = trials
+    door = socket.socket(socket.AF_UNIX)                          # another program that would do what it is asked for
+    knock = box.near(place).with_suffix(".sock")                  # a short path: a longer one does not fit into a socket
     try:
-        done = subprocess.run([sys.executable, box.__file__, str(place)], input=f"echo in > {inside.name}; echo out > ../{outside.name}; {{ ls /tmp || ls /run/user/*/; }} > /dev/null && echo 'the door is open'\n", capture_output=True, text=True, timeout=60)
+        knock.unlink(missing_ok=True)
+        door.bind(str(knock))
+        door.listen()
+        ask = f"echo in > {inside.name}; echo out > ../{outside.name}; {{ ls {knock.parent} || ls /run/user/*/ || {shlex.quote(sys.executable)} -c 'import socket; socket.socket(socket.AF_UNIX).connect(\"{knock}\")'; }} > /dev/null && echo 'the door is open'\n"
+        done = subprocess.run([sys.executable, box.__file__, str(place)], input=ask, capture_output=True, text=True, timeout=60)
         said = done.stdout + done.stderr
     except (OSError, subprocess.TimeoutExpired) as error:
         said = str(error)
+    finally:
+        door.close()
+        with contextlib.suppress(OSError):                        # somebody's folder of that name stays, and there is no fence then
+            knock.unlink()
     runs, holds = inside.stat().st_size > 0, outside.stat().st_size == 0 and "the door is open" not in said
     for path in trials:
         path.unlink()
@@ -1311,6 +1365,12 @@ def without(folder):
     return rest(folder) if shut else [folder]
 
 
+def common():
+    """The same settings in the folders of the system: those are open as a whole, so each file is closed by itself. On a Mac Codex opens /etc after all bans but those with a mask, so they become one."""
+    found = sorted({os.path.realpath(path) for tops in COMMON for top in glob.glob(tops) for name in SETTINGS for path in [os.path.join(top, name)] if os.path.exists(path)})
+    return [f"{path}/**" if os.path.isdir(path) else f"{path[:-1]}[{path[-1]}]" for path in found] if MAC else found
+
+
 def shelf(folder):
     """Do only programs lie here, as in ~/.local/bin? PowerShell finds a program by its name only in a folder that it may read."""
     return os.access(folder, os.R_OK) and all(p.is_file() and (p.suffix.lower() in (".exe", ".cmd", ".bat", ".ps1", ".dll", ".shim") or p.with_suffix(".cmd").is_file()) or p.name == "node_modules" for p in folder.iterdir())
@@ -1342,13 +1402,6 @@ def tools(place, root):
             itself = one.parent if WINDOWS and shelf(one.parent) else one
             allowed |= {str(next((f for f in (folder, one.parent) if installed(f, around)), itself)), *([str(one.parent / "node_modules")] if one.suffix.lower() == ".cmd" and (one.parent / "node_modules").is_dir() else [])}
     return sorted(str(part) for one in allowed for part in without(Path(one)))
-
-
-def aside(name):
-    """On a Mac mktemp, xcrun and clang do not ask TMPDIR: they take a folder that all programs of the user share. With this variable they get one of their own in it."""
-    own = {"DIRHELPER_USER_DIR_SUFFIX": name}
-    folders = [os.path.realpath(out("getconf", f"DARWIN_USER_{kind}_DIR", env=own, check=False).strip()) for kind in ("TEMP", "CACHE")]
-    return (own, folders) if all(os.path.basename(f) == name for f in folders) else ({}, [])       # never the shared one: it is opened for writing and deleted afterwards
 
 
 def awake():
@@ -1414,9 +1467,9 @@ def codex(run, place, text):
     readable, corepack = tools(place, Path(run.data["root"])), Path(os.environ.get("LOCALAPPDATA") or Path.home() / ".cache") / "node/corepack"
     if corepack.is_dir():                                         # pnpm and yarn keep themselves here
         readable, own = [*readable, corepack], {**own, "COREPACK_HOME": corepack}
-    named, spare = aside(f"recheck-{run.path.name}") if MAC else ({}, [])
+    named, spare = box.aside(f"recheck-{run.path.name}") if MAC else ({}, [])
     own.update(named)
-    files = {quote(":minimal"): '"read"', **{quote(p): '"read"' for p in readable}, **{quote(p): '"deny"' for p in MAC_CLOSED if MAC}, **{quote(p): '"write"' for p in spare}, quote(":workspace_roots"): '{"."="write"}'}
+    files = {quote(":minimal"): '"read"', **{quote(p): '"read"' for p in readable}, **{quote(p): '"deny"' for p in [*MAC_CLOSED * MAC, *common()]}, **{quote(p): '"write"' for p in spare}, quote(":workspace_roots"): '{"."="write"}'}
     settings = {"model_reasoning_effort": quote(EFFORT), "approval_policy": '"never"', "web_search": '"disabled"', "default_permissions": '"recheck"', "allow_login_shell": "false", "features.shell_snapshot": "false",      # the shell does not depend on what its owner has written into .zshrc
                 "permissions.recheck": table({"filesystem": table(files)}), **({"windows.sandbox": '"mxc"'} if WINDOWS else {}), "shell_environment_policy.inherit": '"core"', "shell_environment_policy.set": table({k: quote(v) for k, v in own.items()})}
     base = run.path / f"codex-{run.round}"
@@ -1561,14 +1614,54 @@ def show(result):
 
 # ---------------------------------------------------------------- dropped findings, causes, the decision
 
-def record(run, tree, who, findings):
+def whose(one):
+    return "сломало исправление" if one["ours"] else "так было и до исправлений"
+
+
+def answers(run, name):
+    """What the judge of the fixes has written about the scenarios: for each the worst of his answers, and the other breaks beside it. What cannot be understood, or is passed over in silence, nobody has checked, and a break without a mark is taken for the worse. Nothing at all when he has written nothing."""
+    file, said = run.path / "copies" / name / ANSWERS, {}
+    for row in file.read_text(encoding="utf-8", errors="replace").splitlines() if file.is_file() else ():
+        number, *rest = [part.strip(" \t`*") for part in row.strip(" \t|").split("|")]
+        if rest and (number := re.search(r"\d+", number)):
+            kind = next((kind for kind in KINDS if rest[0].lower().startswith(kind)), None)
+            parts = [part.strip().lower() for part in re.split(r"[^\w\s]+", " | ".join(rest))]          # a mark is a word by itself: "редкий символ ломает вывод" is none. The first one counts: after the marks comes the story
+            worse = lambda mark, milder: next((bool(re.fullmatch(mark, part)) for part in parts if re.fullmatch(f"{mark}|{milder}", part)), True)
+            usual, mine = worse(r"обычн\w+( случа\w+)?", r"редк\w+( случа\w+)?"), worse(r"слома\w+( исправлени\w+)?", "(так( и)? было|не слома).*")
+            said.setdefault(number[0], []).append({"kind": kind or UNKNOWN, "usual": kind == BROKEN and usual, "ours": kind == BROKEN and mine, "what": " | ".join(part for part in rest[bool(kind):] if part.lower() not in ("обычно", "редко", "сломало исправление", "так было"))})
+    asked = re.findall(r"(?m)^\s*(\d+)[.)]\s", (run.path / "scenarios.md").read_text(encoding="utf-8")) if said else []
+    silent = [{"kind": UNKNOWN, "usual": False, "ours": False, "what": "судья не ответил"}]
+    ranked = {n: sorted(said.get(n, silent), key=lambda one: (KINDS.index(one["kind"]), not one["usual"], not one["ours"])) for n in sorted({*asked, *said}, key=int)}
+    return {n: {**worst, "what": worst["what"] + "".join(f"; ещё {'обычно' if one['usual'] else 'редко'}, {whose(one)}: {one['what']}" for one in rest if one["kind"] == BROKEN)} for n, (worst, *rest) in ranked.items()}
+
+
+def heard(run, news):
+    """What the judge has said about the code as it is now. Once it has changed, his answers say nothing about it."""
+    return next((look["answers"] for look, fresh in reversed([*zip(run.data["reviews"], news[1:])]) if look.get("answers") and not fresh), {})
+
+
+def failing(data, said, ours=False):
+    """Scenarios that fail in a case that is not rare, and nobody has written down why they stay so. With "ours" only those that a fix has broken."""
+    return {n: one for n, one in said.items() if one["usual"] and (one["ours"] or not ours) and n not in data["left"]}
+
+
+def spell(said, left=()):
+    """The same in words, for the log and for the report: first what matters."""
+    of = lambda kind, usual=False: [n for n, one in said.items() if (one["kind"], one["usual"]) == (kind, usual)]
+    return "; ".join([f"проходят {', '.join(of(PASSES))}"] * bool(of(PASSES)) + [f"нарушен {n}, {whose(said[n])}: {said[n]['what']}" + (f". Оставлен: {left[n]}" if n in left else "") for n in of(BROKEN, True)]
+                     + [f"{n} проходит, кроме редкого случая, {whose(said[n])}: {said[n]['what']}" for n in of(BROKEN)] + [f"не проверен {n}: {said[n]['what']}" for n in of(UNKNOWN)])
+
+
+def record(run, tree, who, findings, said=()):
     with run.change() as data:
         if not over(run) and all(r["round"] != run.round for r in data["reviews"]):         # a new round makes everything dropped before it one round older
             items = [{**i, "left": i["left"] - 1} for i in read(run.project / "rejected.json")]
             write(run.project / "rejected.json", [i for i in items if i["left"] >= 0])
             data["tried"], data["attempts"] = empty()["tried"], 0
-        data["reviews"].append({"round": run.round, "tree": tree, "by": who, "findings": findings})
-    run.log(f"{'последний взгляд' if over(run) else f'круг {run.round}'}, проверял {who}: находок {findings}")
+        data["reviews"].append({"round": run.round, "tree": tree, "by": who, "findings": findings, "exact": data["exact"] if data["snap"] == tree else "", **({"answers": said} if said else {})})
+        data["prepared"].pop(who, None)                           # the copy goes, and the same answer is not counted twice
+        data["left"] = {} if said else data["left"]               # the reasons were about his former answers
+    run.log(f"{'последний взгляд' if over(run) else f'круг {run.round}'}, проверял {who}: находок {findings}" + (f". Сценарии: {spell(said)}" if said else ""))
 
 
 def remind(run):
@@ -1622,11 +1715,11 @@ def ours(data, name, fixed=()):
     return name not in data["others"] or name in {place.split("::")[0] for place in (*fixed, *(p for r in data["rounds"] for p in r["fixed"]))}
 
 
-def unlooked(run, now, end=False):
-    """What a reviewer would see in this state and only its author has seen. Documents count where a builder reads them, and at the end only those that were checked: an old mistake may be written down in the others."""
+def changed(run, now, end=False):
+    """For the code before the change and for every look: what a reviewer would see now and that state did not have. Documents count where a builder reads them, and at the end only those that were checked: an old mistake may be written down in the others."""
     data = run.data
     if not data["reviews"]:
-        return []
+        return [[]]
     trees = [data["before"], *(r["tree"] for r in data["reviews"]), data["tried"]["tree"] or data["reviews"][-1]["tree"], now]         # the last but one is what the last round was closed with
     opened = dict(zip(dict.fromkeys(trees), run.shadow.open(*dict.fromkeys(trees))))
     *seen, closed, state = (run.shadow.rows(opened[tree]) for tree in trees)
@@ -1634,8 +1727,12 @@ def unlooked(run, now, end=False):
     checked = lambda n: any(rows.get(n) != seen[0].get(n) for rows in (*seen[1:], closed))
     late = lambda n: checked(n) or not end
     counts = lambda n: prose and late(n) if TEXTS.search(n) else ours(data, n) or PAPERS.search(n) and late(n)          # documents and tests are not named in --fixed, so nobody can tell whose edit it was
-    fresh = lambda rows: [n for n in sorted({**rows, **state}) if rows.get(n) != state.get(n) and counts(n)]
-    return fresh(seen[-1]) if all(map(fresh, seen)) else []       # half of one state and half of another is a new one
+    return [[n for n in sorted({**rows, **state}) if rows.get(n) != state.get(n) and counts(n)] for rows in seen]
+
+
+def unlooked(news):
+    """What only its author has seen."""
+    return news[-1] if all(news) else []                          # half of one state and half of another is a new one
 
 
 def close(run, given):
@@ -1666,17 +1763,22 @@ def close(run, given):
         if touched and not named:
             fail(f"Код изменился ({brief(touched)}), а {'в --fixed этого нет' if given.fixed else '--fixed пуст'}. Назови исправленные места или верни код как был.")
         text = data["text"] and all(TEXTS.search(n) or not ours(data, n, fixed) for n in run.shadow.visible(sorted(differs)))          # a text has led to a fix in the code: from the next look on it is code
-        verdict, why = decide({**data, "text": text}, fixed, int(found[1]), int(found[2]), grown, not looked(), unlooked(run, now))
+        news, total = changed(run, now), int(found[2])
+        said = heard(run, news)
+        broken, unsure = failing(data, said), [n for n, one in said.items() if one["kind"] == UNKNOWN]
+        passed = max(min(int(found[1]), total - len(broken)), 0)
+        verdict, why = decide({**data, "text": text}, fixed, passed, total, grown, not looked(), unlooked(news))
+        why += f". Второй судья: {spell(broken)}. Он неправ, или так было и до задачи — запиши почему и закрой круг снова: {LEAVE}" * bool(broken) + f". Из них судья не проверил {', '.join(unsure)}: засчитано только с твоих слов" * bool(unsure)
         data["tried"] = {"fixed": fixed, "tree": now}
         if verdict == "ЧИНИТЬ":
             data["attempts"] += 1
         else:
-            data["rounds"].append({"fixed": fixed, "scenarios": given.scenarios, "verdict": verdict})
+            data["rounds"].append({"fixed": fixed, "scenarios": f"{passed}/{total}", "verdict": verdict})
             data["text"] = text
             data["prepared"] = {}                                 # a copy of this round is no review of the next one
         fresh, keyed = unseen(run, now) if verdict not in ("ЧИНИТЬ", "ГОТОВО") else ("", [])
         data.update({"shown": now, "keyed": keyed} if fresh else {})      # told below, before the next review
-    run.log(f"круг {number}: сценарии {given.scenarios}, исправлено: {', '.join(given.fixed) or 'ничего'}. {verdict}: {why}")
+    run.log(f"круг {number}: сценарии {passed}/{total}, исправлено: {', '.join(given.fixed) or 'ничего'}. {verdict}: {why}")
     print(f"{verdict}: {why}.\nИсправления добавили {grown} строк кода, вся задача {data['size']}.")
     if fresh:
         print(f"{fresh} Посмотри, нет ли там личного. Лишнее закрой: --hide ШАБЛОН")
@@ -1723,9 +1825,10 @@ def undo(run, names):
                         os.unlink(root / part)
                     else:
                         shutil.move(root / part, aside / part)
+        exact = run.shadow.rows(data["exact"]) if data["exact"] else ()          # a run of a former version has none, and without git a file may have been named only later
         for name in names:
             if name in was:
-                run.shadow.lay(name, data["exact"] or data["snap"])         # a run of a former version has none
+                run.shadow.lay(name, data["exact"] if name in exact else data["snap"])
     back, new = ([n for n in names if (n in was) == known] for known in (True, False))
     said = "; ".join([f"возвращено как было: {', '.join(back)}"] * bool(back) + [f"убрано, до исправления этого не было: {', '.join(new)}"] * bool(new))
     run.log(said)
@@ -1748,13 +1851,21 @@ def attempt(run, command):
 
 
 def finish(run, why):
-    fresh = unlooked(run, run.shadow.take(), end=True) if run.shadow.git.exists() and Path(run.data["root"]).is_dir() else []
+    first = run.shadow.git.exists()                               # the second time all that there was to say is in the log
+    news = changed(run, run.shadow.take(), end=True) if first and Path(run.data["root"]).is_dir() else [[]]
+    fresh, said = unlooked(news), heard(run, news)
+    spoilt, looks = failing(run.data, said, ours=True), sum(r["round"] == run.round for r in run.data["reviews"])
+    if spoilt and over(run) and looks <= ATTEMPTS and not why:
+        fail(f"Запуск не закончен: {spell(spoilt)}. {BACK}")
     if fresh and not why:
         fail(f"Запуск не закончен: этого никто, кроме тебя, не видел: {brief(fresh)}. Верни код, каким его смотрели, или покажи второму судье (stages/4-finish.md, «Последний взгляд»). "
              "Правка чужая или закончить велел пользователь — назови причину: finish --unseen ПОЧЕМУ, и скажи об этом в отчёте.")
     sweep(run.path)
-    run.log("запуск закончен" + (f". Никто не видел: {brief(fresh)}. Причина: {why}" if fresh else ""))
+    count = f"Сценарии для отчёта, по ответу второго судьи: {spell(said, run.data['left'])}" if said else f"Сценарии для отчёта: {run.data['rounds'][-1]['scenarios']}" + ", и кроме тебя их никто не проходил" * (not run.data["text"]) if first and run.data["rounds"] else ""
+    run.log("запуск закончен" + (f". Никто не видел: {brief(fresh)}. Причина: {why}" if fresh else "") + f". {count}" * bool(count))
     print(f"Копии и пробные файлы удалены. Журнал: {run.name}/log.md" + (f"\nФайлы, убранные откатом, остались: {run.name}/undone" if (run.path / "undone").exists() else ""))
+    if count:
+        print(count)
     for reason in run.data["bare"]:
         print(f"Помощники работали без ограды, скажи об этом в отчёте: {reason}")
 
@@ -1794,6 +1905,7 @@ def main():
     p["prepare"].add_argument("--bare", default="")
     p["finish"].add_argument("--unseen", default="")
     p["reviewed"].add_argument("--findings", type=int, required=True)
+    p["diff"].add_argument("--steps", action="store_true")
     p["snap"].add_argument("file", nargs="*")
     p["undo"].add_argument("file", nargs="+")
     p["try"].add_argument("words", nargs=argparse.REMAINDER)
@@ -1832,10 +1944,25 @@ def main():
     elif given.command == "reviewed":
         if given.name not in run.data["prepared"]:
             fail(f"Копии «{given.name}» в этом круге не было: сначала prepare.")
-        record(run, run.data["prepared"][given.name], given.name, given.findings)
+        said = answers(run, given.name) if JUDGES.get(given.name.rstrip(string.digits)) == "fixes" else {}
+        record(run, run.data["prepared"][given.name], given.name, given.findings, said)
         clear(run.path / "copies" / given.name)
+        if said:
+            print(f"Сценарии: {spell(said)}.")
         if over(run):
-            print("Это был последний взгляд. Код больше не меняй: что стоит чинить, назови в отчёте с советом. Утечка или потеря данных — исправь и покажи ещё раз: prepare --urgent ЧТО.")
+            looks, spoilt = [r for r in run.data["reviews"] if r["round"] == run.round], failing(run.data, said, ours=True)
+            usual = [{n for n, one in look.get("answers", {}).items() if one["usual"]} for look in looks]
+            worse = len(looks) > 1 and failing({"left": {}}, looks[-2].get("answers", {}), ours=True) and (len(usual[-1]) > len(usual[-2]) or {*spoilt} - usual[-2])
+            back = changed(run, looks[-1]["tree"], end=True)[-2] if worse else []
+            names = [n for n in run.shadow.names(looks[-2]["tree"], looks[-1]["tree"]) if n in back or ours(run.data, n) and not TEXTS.search(n)] if worse else []          # code that no reviewer is shown goes back as well
+            if names:
+                with run.change() as data:                        # whichever of the two states stays, nothing more is asked about it
+                    data.update(snap=looks[-2]["tree"], exact=looks[-2].get("exact", ""))
+                    data["left"].update(dict.fromkeys(usual[-1] | usual[-2], "после срочной правки сломанного стало больше, дальше не чинили"))
+                print(f"Стало хуже. Снимал исправление — верни код, каким его видел прошлый взгляд: undo RUN {' '.join(map(shlex.quote, names))}, чужие файлы из команды убери. Закрывал утечку или потерю данных — оставь как есть. Потом заканчивай, а что осталось сломанным, назови в отчёте.")
+            elif spoilt and len(looks) <= ATTEMPTS:
+                print(f"Исправление сломало сценарий {', '.join(spoilt)}. {BACK}.")
+            print("Это был последний взгляд. Остальной код больше не меняй: что стоит чинить, назови в отчёте с советом. Утечка или потеря данных — исправь и покажи ещё раз: prepare --urgent ЧТО.")
         remind(run)
     elif given.command == "snap":
         snap(run, given.file)
@@ -1843,6 +1970,13 @@ def main():
         undo(run, given.file)
     elif given.command == "try":
         attempt(run, given.words[given.words[:1] == ["--"]:])
+    elif given.command == "reject" and re.match(r"\s*сценари[йи]\b", given.place, re.I):
+        numbers = re.findall(r"\d+", given.place) if re.fullmatch(r"\s*сценари[йи]\s[\s\d,и]+", given.place, re.I) else []          # a guess could excuse another scenario
+        if not numbers:
+            fail("Назови только номера: --place \"сценарий 2\" или \"сценарии 1, 3\". Остальное пиши в --what")
+        with run.change() as data:
+            data["left"].update(dict.fromkeys(numbers, given.why))
+        run.log(f"сценарий {', '.join(numbers)} остаётся как есть: {given.what}. Причина: {given.why}")
     elif given.command == "reject":
         remember(run, "rejected.json", {"place": given.place, "what": given.what, "why": given.why, "left": REJECT_ROUNDS})
         run.log(f"отброшено: {given.place}: {given.what}. Причина: {given.why}")
@@ -1850,7 +1984,11 @@ def main():
         remember(run, "causes.json", {"place": given.place, "what": given.what, "date": f"{datetime.date.today():%d.%m.%Y}", "run": run.path.name})
         run.log(f"причина: {given.place}: {given.what}")
     elif given.command == "diff":
-        print(run.shadow.diff(run.data["first"], run.shadow.take()))
+        was = run.data["first"]
+        for tree, who in [(r["tree"], r["by"]) for r in run.data["reviews"] if given.steps] + [(run.shadow.take(), "ещё никто")]:
+            if tree != was:
+                print(f"=== это смотрел: {who} ===\n" * given.steps + run.shadow.diff(was, tree))
+            was = tree
     elif given.command == "close":
         close(run, given)
     elif given.command == "status":
