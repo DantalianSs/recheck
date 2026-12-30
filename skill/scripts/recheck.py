@@ -11,7 +11,7 @@
   recheck.py reject RUN --place P --what W --why Y    remember a dropped finding for three rounds; --place "сценарий N": the judge calls it broken, and there is a reason to leave it
   recheck.py cause RUN --place P --what W             remember a proven cause, to notice the same mistake next time
   recheck.py diff RUN [--steps]    all fixes since the start; --steps: apart, what each reviewer has seen first
-  recheck.py close RUN --scenarios PASSED/TOTAL [--fixed FILE::FUNCTION ...]   end of a round: what next
+  recheck.py close RUN --scenarios PASSED/TOTAL [--fixed FILE::FUNCTION ...]   end of a round: what next; --scenarios позже: in the one-off form the first fixes are looked at while the author still checks them
   recheck.py status RUN            where the run stands (read it again after the conversation was compacted)
   recheck.py limits [--wait]       what is left of the Codex limits; --wait sleeps until the five-hour window resets
   recheck.py finish RUN [--unseen WHY]       delete the copies and the trial files, keep the log; refuses while there is code that only its author has seen
@@ -96,6 +96,7 @@ FENCED = ("Команды идут только через песочницу. �
           "Записи решений проекта, его `AGENTS.md`, `CLAUDE.md` и история вне копии тоже закрыты: проверяй без них.\n\n"
           "Программы, оставленные в фоне, кончаются вместе со своей командой. " + ("Браузер за оградой не запускается." if MAC else "Браузеру нужен `--no-sandbox`."))
 LAST = "ПОСЛЕДНИЙ ВЗГЛЯД"       # the rounds are over, but nobody has seen the last fixes yet
+LATER, UNTOLD = "позже", "без чисел, полная проверка не закончена"        # in place of the numbers of the scenarios, and what the log says then: the next round needs them
 SHOW = "Покажи их второму судье (stages/4-finish.md, «Последний взгляд»). То, что он найдёт, не чини, а назови в отчёте"
 OVER = ("ГОТОВО", "СТОП", LAST)
 BROKEN, UNKNOWN, PASSES = KINDS = ("нарушен", "не проверял", "проходит")         # what he may say about it, the worst first
@@ -928,6 +929,8 @@ def clear(place):
 # ---------------------------------------------------------------- the copy and the task for a reviewer
 
 WIDE = "Ошибка была и до этого изменения — тоже назови её и отметь это."
+DEADLINE = ("На всю работу у тебя 15 минут. Время само тебе не показывают, поэтому начинай каждую команду с `date +%T` и следи за ним. После двенадцатой минуты новых прогонов не начинай, "
+         "запиши ответы и заканчивай, непроверенное отметь «не проверял».\n\n")          # for the judge of the fixes: words are enough, all who were tried have kept to them
 NARROW = "Сообщай только об ошибках, которые внесло само изменение, и о тех, которые оно пыталось убрать и не убрало. Остальные ошибки вокруг, даже настоящие, здесь не нужны."
 
 
@@ -938,6 +941,11 @@ def unseen(run, tree, seen=False):
     fresh, inside = [n for n in run.shadow.visible(run.shadow.files(tree)) if n not in known], [n for n in keyed if n not in data["keyed"] + data["named"] * seen]
     return " ".join([f"Появились новые файлы, и проверяющий их увидит: {listed(fresh, run.path / 'outside.txt')}."] * bool(fresh)
                     + [f"Появились ключи или пароли внутри файлов: {listed(inside, run.path / 'keys.txt')}. Их заменят нули, но пароль попроще скрипт мог не узнать."] * bool(inside)), keyed
+
+
+def called(name):
+    """What a judge is called for, if it is one: plan2 is a plan as well."""
+    return JUDGES.get(name.rstrip(string.digits))
 
 
 def prepare(run, name, seen=False, urgent="", bare=""):
@@ -963,11 +971,12 @@ def prepare(run, name, seen=False, urgent="", bare=""):
     for path in (path for folder in needed for mask in ("*", "bin/*activate*", "Scripts/*activate*") for path in (Path(data["root"]) / folder).glob(mask) if path.is_file() and not private(path)):
         run.shadow.keys.learn(path.read_text(encoding="utf-8", errors="surrogateescape"))      # settings of an environment: pip.conf may hold the password of a private index, bin/activate somebody's variables
     with run.change() as data:
-        last = looks[-1:] or [r["tree"] for r in data["reviews"] if r["round"] == run.round - 1]
+        judge = called(name)
+        former = [r["tree"] for r in data["reviews"] if judge == called(r["by"]) == "fixes" and data["mode"] != "loop"]          # in the one-off form a new judge may follow him in the same round
+        last = looks[-1:] or former[-1:] or [r["tree"] for r in data["reviews"] if r["round"] == run.round - 1]
         before = last[0] if last else data["before"]              # from the second round on only the fixes are looked at
         if not last and data["paths"]:                            # what somebody else has changed since the start is not ours either
             before = run.shadow.mix(before, now, [n for n in run.shadow.names(before, now) if not within(n, data["paths"])])
-        judge = JUDGES.get(name.rstrip(string.digits))            # plan2 is a plan as well
         trees = {**({"first": data["first"]} if judge == "fixes" else {}), "before": before, "after": now}          # a scenario that fails now may have failed before all the fixes as well
         states = dict(zip(trees, run.shadow.open(*trees.values())))
         if states.get("first") == states["before"]:
@@ -1018,6 +1027,7 @@ def prepare(run, name, seen=False, urgent="", bare=""):
         with run.change() as data:
             data["bare"] = sorted({*data["bare"], why})
         run.log(f"помощник {name} без ограды: {why}")
+    text = text.replace("{deadline}\n\n", DEADLINE * (data["mode"] == "once" and not data["text"]))          # in a loop what is seen late has been worth fixing
     text = text.replace("{where}", data["where"]).replace("{scope}", NARROW if last else WIDE).replace("{request}", request)
     if megabytes > COPY_LIMIT_MB:
         text += f"\nЗависимости не скопированы ({megabytes} МБ), поэтому часть тестов может не запуститься: это не ошибка проекта.\n"
@@ -1539,6 +1549,11 @@ def over(run):
     return bool(run.data["rounds"]) and run.data["rounds"][-1]["verdict"] in OVER
 
 
+def untold(run):
+    """The full check was still going on when the last round was closed, and nobody has said yet how it has ended."""
+    return bool(run.data["rounds"]) and run.data["rounds"][-1]["scenarios"] == UNTOLD
+
+
 def still_open(run):
     if over(run):
         fail("Круги закончены. Новый запуск только по просьбе пользователя: start")
@@ -1567,7 +1582,7 @@ def lacking(run):
 def stage(run):
     """The page of the skill that says what to do now. Only Claude knows whether it still sorts the findings or already repairs, and whether Codex can look at all: then more than one is named."""
     mine, two = counted(run)
-    pages = ["4-finish"] if over(run) else ["4-finish"] * bool(run.data["rounds"]) + ["1-review"] if lacking(run) else ["1-review"] * (two and len(mine) == 1) + ["2-triage", "3-fix"]
+    pages = ["4-finish"] if over(run) else ["3-fix"] * untold(run) + ["4-finish"] * bool(run.data["rounds"]) + ["1-review"] if lacking(run) else ["1-review"] * (two and len(mine) == 1) + ["2-triage", "3-fix"]
     page = lambda name: f"{SKILL.as_posix()}/stages/{name}.md"
     return " или ".join(map(page, pages)) + f", и ещё {page('text')}" * bool(run.data["text"]) + f", и ещё {page('eco')}" * (run.data["mode"] == "eco")
 
@@ -1736,17 +1751,18 @@ def unlooked(news):
 
 
 def close(run, given):
-    found = re.fullmatch(r"(\d+)/(\d+)", given.scenarios)
+    later = given.scenarios == LATER
+    found = re.fullmatch(r"(\d+)/(\d+)", "1/1" if later else given.scenarios)
     if not found or not 0 <= int(found[1]) <= int(found[2]) or not int(found[2]):
         fail("Сценарии укажи так: --scenarios ПРОШЛО/ВСЕГО, например 5/5")
     still_open(run)
     with run.change() as data:
         root, now = Path(data["root"]), run.shadow.take()
         reviews = lambda: [r for r in data["reviews"] if r["round"] == run.round]
-        looked = lambda: len(set(run.shadow.open(reviews()[0]["tree"], now))) == 1        # has a reviewer seen all that may be seen
+        looked = lambda tree: len(set(run.shadow.open(tree, now))) == 1        # has a reviewer seen all that may be seen
         if data["rounds"] and not reviews():                      # nothing to look at in this round: then the one before it goes on
             data["rounds"].pop()
-            if not looked():
+            if not looked(reviews()[0]["tree"]):
                 fail("В этом круге ещё не было ревью.")
         if trouble := lacking(run):
             fail(trouble)
@@ -1767,18 +1783,23 @@ def close(run, given):
         said = heard(run, news)
         broken, unsure = failing(data, said), [n for n, one in said.items() if one["kind"] == UNKNOWN]
         passed = max(min(int(found[1]), total - len(broken)), 0)
-        verdict, why = decide({**data, "text": text}, fixed, passed, total, grown, not looked(), unlooked(news))
+        last = next((look["tree"] for look in reversed(mine[1:]) if data["mode"] != "loop" and called(look["by"]) == "fixes"), "")          # in the one-off form a new judge may have looked after the former
+        late = {*run.shadow.names(last, now), *run.shadow.still} if last else {place.split("::")[0] for place in fixed}          # and then only what was fixed after him needs one more look
+        verdict, why = decide({**data, "text": text}, [place for place in fixed if place.split("::")[0] in late], passed, total, grown, not looked(last or reviews()[0]["tree"]), unlooked(news))
+        if later and (verdict != "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ" or data["attempts"]):
+            fail(f"«{LATER}» годится один раз: в одноразовой форме, когда первые исправления ещё покажут. Здесь дождись конца полной проверки и назови числа: --scenarios 5/5")
+        told = UNTOLD if later else f"{passed}/{total}"
         why += f". Второй судья: {spell(broken)}. Он неправ, или так было и до задачи — запиши почему и закрой круг снова: {LEAVE}" * bool(broken) + f". Из них судья не проверил {', '.join(unsure)}: засчитано только с твоих слов" * bool(unsure)
         data["tried"] = {"fixed": fixed, "tree": now}
         if verdict == "ЧИНИТЬ":
             data["attempts"] += 1
         else:
-            data["rounds"].append({"fixed": fixed, "scenarios": f"{passed}/{total}", "verdict": verdict})
+            data["rounds"].append({"fixed": fixed, "scenarios": told, "verdict": verdict})
             data["text"] = text
             data["prepared"] = {}                                 # a copy of this round is no review of the next one
         fresh, keyed = unseen(run, now) if verdict not in ("ЧИНИТЬ", "ГОТОВО") else ("", [])
         data.update({"shown": now, "keyed": keyed} if fresh else {})      # told below, before the next review
-    run.log(f"круг {number}: сценарии {passed}/{total}, исправлено: {', '.join(given.fixed) or 'ничего'}. {verdict}: {why}")
+    run.log(f"круг {number}: сценарии {told}, исправлено: {', '.join(given.fixed) or 'ничего'}. {verdict}: {why}")
     print(f"{verdict}: {why}.\nИсправления добавили {grown} строк кода, вся задача {data['size']}.")
     if fresh:
         print(f"{fresh} Посмотри, нет ли там личного. Лишнее закрой: --hide ШАБЛОН")
@@ -1857,6 +1878,8 @@ def finish(run, why):
     spoilt, looks = failing(run.data, said, ours=True), sum(r["round"] == run.round for r in run.data["reviews"])
     if spoilt and over(run) and looks <= ATTEMPTS and not why:
         fail(f"Запуск не закончен: {spell(spoilt)}. {BACK}")
+    if first and untold(run) and not why:
+        fail("Запуск не закончен: чем кончилась полная проверка, не сказано. Закрой круг с её числами: close RUN --scenarios 5/5, исправлял — ещё и --fixed")
     if fresh and not why:
         fail(f"Запуск не закончен: этого никто, кроме тебя, не видел: {brief(fresh)}. Верни код, каким его смотрели, или покажи второму судье (stages/4-finish.md, «Последний взгляд»). "
              "Правка чужая или закончить велел пользователь — назови причину: finish --unseen ПОЧЕМУ, и скажи об этом в отчёте.")
@@ -1944,7 +1967,7 @@ def main():
     elif given.command == "reviewed":
         if given.name not in run.data["prepared"]:
             fail(f"Копии «{given.name}» в этом круге не было: сначала prepare.")
-        said = answers(run, given.name) if JUDGES.get(given.name.rstrip(string.digits)) == "fixes" else {}
+        said = answers(run, given.name) if called(given.name) == "fixes" else {}
         record(run, run.data["prepared"][given.name], given.name, given.findings, said)
         clear(run.path / "copies" / given.name)
         if said:

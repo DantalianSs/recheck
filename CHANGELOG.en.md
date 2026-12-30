@@ -4,6 +4,10 @@
 
 This is what you will notice if you use the skill. To update: `git -C ~/.local/share/recheck pull`.
 
+## 2026-12-30
+
+- **A one-off check of code is shorter.** The second judge looks at the first fixes while Claude is still running all tests and scenarios, not after that, and has 15 minutes for everything. Calculated on 28 past checks, the average goes from 55 to 49 minutes. Whatever the judge didn't get to is in the report as not checked. If Claude itself finds a mistake in the meantime, a new judge looks at the corrected code. Loops and the check of documents haven't changed.
+
 ## 2026-12-26
 
 - **The skill answers in your language.** Questions, progress, notifications and the report come in the language you write in. Until now everything was in Russian. The skill's own instructions, the messages of its script and the labels of the profile are still in Russian.

@@ -85,7 +85,7 @@ What was dropped, and the causes, are checked by the second judge, a fresh Claud
 
 ### 3. Fixing
 
-First a test that fails, then the change that makes it pass. A new test runs in the Codex sandbox first, where it can write only to the project and to temporary folders. Before its first normal run Claude also checks that the test doesn't delete anything real. Of the possible ways Claude takes the one that removes the cause completely and adds the least that is new. At the end all tests of the project and all scenarios are run.
+First a test that fails, then the change that makes it pass. A new test runs in the Codex sandbox first, where it can write only to the project and to temporary folders. Before its first normal run Claude also checks that the test doesn't delete anything real. Of the possible ways Claude takes the one that removes the cause completely and adds the least that is new. At the end all tests of the project and all scenarios are run. In a one-off check that goes the full way, the second judge looks at the first fixes at the same time.
 
 ### 4. What next
 
@@ -101,7 +101,7 @@ The first round looks at the whole change, the next ones only at the fixes.
 
 A fix that only its author has seen isn't handed over. The second judge looks at the last fixes, and after that nothing new is repaired: whatever it finds goes into the report. There are two exceptions. A leak or a loss of data is fixed at once. And a fix that has broken something you asked for is taken back, unless things are worse without it. Both are looked at again. While there is something in the code that nobody has seen, the script won't finish the run.
 
-When the second judge looks at the fixes, it also answers for every scenario: it passes, it's broken, or it wasn't checked. One that is broken in normal use doesn't count as passed, even if it passed when Claude ran it. These answers are in the report. If there was nothing to fix, or only Codex has looked at the fixes, then Claude alone has gone through the scenarios, and the report says so.
+When the second judge looks at the fixes, it also answers for every scenario: it passes, it's broken, or it wasn't checked. In a one-off check of code it has 15 minutes for everything, and whatever it didn't get to is in the report as not checked. One that is broken in normal use doesn't count as passed, even if it passed when Claude ran it. These answers are in the report. If there was nothing to fix, or only Codex has looked at the fixes, then Claude alone has gone through the scenarios, and the report says so.
 
 ### The short way, the full way, and the way for texts
 

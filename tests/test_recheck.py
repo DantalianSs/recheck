@@ -2002,6 +2002,139 @@ class Rounds(Case):
         self.assertEqual({*module.KINDS}, {"проходит", "нарушен", "не проверял"})
         self.assertIn("пронумерованных строк", (SCRIPT.parents[1] / "stages/1-review.md").read_text(encoding="utf-8"))
 
+    def early(self, *options):
+        """A run with a first fix that is ready while the full check still goes on."""
+        self.project()
+        self.put(f"new{len(options)}.py", "x = 1\n" * 120)
+        run = self.start(*options)
+        self.assertIn("Путь: полный", self.said)
+        self.call("review", run)
+        self.fix(1)
+        return run
+
+    def closed(self, run, said, *fixed, code=0):
+        return self.call("close", run, "--scenarios", said, *(("--fixed", *fixed) if fixed else ()), code=code)
+
+    def test_the_first_fixes_may_be_looked_at_while_the_author_still_checks_them(self):
+        run = self.early()
+        self.assertIn("ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ", self.closed(run, "позже", "app.py::total"))
+        self.assertIn("круг 1: сценарии без чисел, полная проверка не закончена", (run / "log.md").read_text(encoding="utf-8"))
+        self.assertIn("stages/3-fix.md", self.call("status", run))          # what to do meanwhile is said there
+        self.assertIn("ещё не было ревью", self.closed(run, "1/1", code=1))
+        self.assertIn("проходят 1", self.answered(run, "1 | проходит | запуском"))
+        self.assertIn("чем кончилась полная проверка", self.call("finish", run, code=1))
+        self.assertIn("назови числа", self.closed(run, "позже", code=1))
+        self.assertIn("ГОТОВО", self.closed(run, "1/1"))
+        self.assertIn("проходят 1", self.call("finish", run))
+        with self.subTest("the owner wants to finish before that"):
+            self.root = self.box / "work/early"
+            self.root.mkdir()
+            run = self.early()
+            self.closed(run, "позже", "app.py::total")
+            self.assertIn("отчёта: без чисел, полная проверка не закончена", self.call("finish", run, "--unseen", "велели закончить"))
+
+    def test_what_the_author_has_found_meanwhile_is_shown_to_a_new_judge(self):
+        """The former may have answered already. What only the last look sees is not fixed any more."""
+        run = self.early()
+        self.closed(run, "позже", "app.py::total")
+        self.answered(run, "1 | проходит | запуском")
+        self.call("prepare", run, "judge")                        # who sorts what he has found is shown the same fixes
+        self.fix(2)
+        self.call("prepare", run, "fixes2")
+        self.assertIn("-    return sum(a) + 1\n+    return sum(a) + 2", self.git("diff", "HEAD~1", "HEAD", cwd=run / "copies/fixes2"))
+        self.assertIn("return sum(a)\n", self.git("show", "HEAD~2:app.py", cwd=run / "copies/fixes2"))
+        self.call("reviewed", run, "fixes2", "--findings", 1)
+        self.fix(3)
+        self.assertIn("назови числа", self.closed(run, "позже", "app.py::total", code=1))
+        self.assertIn("ПОСЛЕДНИЙ ВЗГЛЯД", self.closed(run, "1/1", "app.py::total"))
+        self.assertIn("-    return sum(a) + 2\n+    return sum(a) + 3", self.look(run))
+        self.call("finish", run)
+
+    def test_nobody_looks_again_at_what_a_new_judge_has_seen(self):
+        """He was called after the former had answered. In a loop the other look belongs to the same round, and what was fixed before it still opens the next one."""
+        for n, order in enumerate((("fixes", "fixes2"), ("fixes2", "fixes"))):
+            with self.subTest(order=order):
+                self.root = self.box / f"work/{n}"
+                self.root.mkdir()
+                run = self.early()
+                self.closed(run, "позже", "app.py::total")
+                self.call("prepare", run, "fixes")
+                self.fix(2)
+                self.call("prepare", run, "fixes2")
+                for name in order:                                # he may have answered before the new one, but is written down after him
+                    self.call("reviewed", run, name, "--findings", 0)
+                self.assertIn("ГОТОВО", self.closed(run, "1/1", "app.py::total"))
+                if n == 0:                                        # by the places that are kept a file of others becomes ours
+                    self.assertEqual(json.loads((run / "run.json").read_text(encoding="utf-8"))["rounds"][-1]["fixed"], ["app.py::total"])
+                self.call("finish", run)
+        with self.subTest("who has only sorted the findings is no judge of the fixes"):
+            self.root = self.box / "work/judge"
+            self.root.mkdir()
+            run = self.early()
+            for answer in ("ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ", "ПОСЛЕДНИЙ ВЗГЛЯД"):
+                self.call("prepare", run, "judge")
+                self.call("reviewed", run, "judge", "--findings", 0)
+                self.assertIn(answer, self.closed(run, "1/1", "app.py::total"))
+                if answer == "ПОСМОТРЕТЬ ИСПРАВЛЕНИЯ":
+                    self.answered(run, "1 | проходит | запуском")
+                    self.fix(2)
+        run = self.early("--loop")
+        self.call("prepare", run, "opus")
+        self.call("reviewed", run, "opus", "--findings", 0)
+        self.assertIn("--fixed пуст", self.closed(run, "1/1", code=1))
+        self.assertIn("ЕЩЁ КРУГ", self.closed(run, "1/1", "app.py::total"))
+
+    def test_what_is_fixed_after_a_new_judge_needs_a_look(self):
+        """Whatever it is: a document that no builder reads, a file that somebody else had changed before, or one that no judge may see."""
+        for name, answer in (("README.md", "ПОСЛЕДНИЙ ВЗГЛЯД"), ("other.py", "ПОСЛЕДНИЙ ВЗГЛЯД"), ("hidden.py", "Их никто не смотрел")):
+            with self.subTest(name):
+                self.root = self.box / "work" / name
+                self.root.mkdir()
+                self.project(more="- Закрыть от проверяющего: hidden.py\n", **{one: "x = 1\n" for one in ("README.md", "other.py", "hidden.py")})
+                self.put("other.py", "x = 2\n")
+                self.put("new.py", "x = 1\n" * 120)
+                run = self.start("--paths", "new.py", "app.py")
+                self.call("review", run)
+                self.fix(1)
+                self.closed(run, "позже", "app.py::total")
+                self.answered(run, "1 | проходит | запуском")
+                self.fix(2)
+                self.call("prepare", run, "fixes2")
+                self.call("reviewed", run, "fixes2", "--findings", 1)
+                self.put(name, "x = 3\n")
+                self.assertIn(answer, self.closed(run, "1/1", "app.py::total", f"{name}::x"))
+
+    def test_the_numbers_may_not_wait_where_nobody_looks_at_the_fixes_next(self):
+        run = self.early("--loop")
+        self.assertIn("назови числа", self.closed(run, "позже", "app.py::total", code=1))
+        self.assertIn("ЕЩЁ КРУГ", self.closed(run, "1/1", "app.py::total"))
+        with self.subTest("a scenario has failed already"):
+            self.root = self.box / "work/failed"
+            self.root.mkdir()
+            run = self.early()
+            self.assertIn("ЧИНИТЬ", self.closed(run, "0/1", "app.py::total"))
+            self.assertIn("назови числа", self.closed(run, "позже", "app.py::total", code=1))
+        with self.subTest("only what is closed from the reviewer"):
+            self.root = self.box / "work/closed"
+            self.root.mkdir()
+            self.project(more="- Закрыть от проверяющего: hidden.py\n", **{"hidden.py": "x = 1\n"})
+            self.put("new.py", "x = 1\n" * 120)
+            run = self.start()
+            self.call("review", run)
+            self.put("hidden.py", "x = 2\n")
+            self.assertIn("назови числа", self.closed(run, "позже", "hidden.py", code=1))
+
+    def test_only_the_judge_of_the_fixes_of_a_single_check_is_given_a_limit(self):
+        """All that long judges have seen late and that was worth fixing they have seen in loops."""
+        for form, limited in (((), True), (("--loop",), False)):
+            with self.subTest(form=form):
+                run = self.early(*form)
+                for name in ("fixes", "judge", "plan", "opus"):
+                    self.call("prepare", run, name)
+                    text = (run / f"task-{name}.md").read_text(encoding="utf-8")
+                    self.assertEqual("15 минут" in text, limited and name == "fixes", name)
+                    self.assertNotIn("{deadline}", text)
+
     def test_once_looks_at_the_last_fixes_too(self):
         run = self.last()
         self.assertIn("Круги закончены", self.call("review", run, code=1))
