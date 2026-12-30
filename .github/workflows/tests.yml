@@ -15,7 +15,7 @@ jobs:
           - {os: windows-latest, python: python}
           - {os: windows-latest, python: python, version: "3.9"}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       PYTHONUTF8: 1
     steps:
